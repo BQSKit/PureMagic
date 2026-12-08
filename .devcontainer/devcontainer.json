@@ -113,7 +113,16 @@
 	// without pdftoppm the editor-side PDF reader cannot render a page either.
 	// Neither binary is in the base image, and --no-install-recommends below
 	// stops anything else from pulling them in, so they must be named.
-	"postCreateCommand": "sudo chown -R vscode:vscode /home/vscode/.claude && git config core.hooksPath .githooks && sudo apt-get update && sudo apt-get install -y --no-install-recommends linux-perf pandoc poppler-utils texlive-latex-base texlive-latex-recommended texlive-latex-extra texlive-science texlive-publishers texlive-fonts-recommended lmodern latexmk git-lfs libgmp-dev libmpfr-dev libblas-dev liblapack-dev python3-maturin nodejs npm && pipx install uv && git lfs install && git lfs pull && git submodule update --init --recursive && pip install -r requirements.txt && (cd cyclosynth && rm -f target/wheels/*.whl && PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1 maturin build --release && pip install target/wheels/*.whl) && npm install -g @anthropic-ai/claude-code",
+	// texlive-fonts-extra carries the fonts acmart typesets with: libertine
+	// (Linux Libertine text), newtx (newtxmath) and inconsolata (zi4). Without
+	// them acmart warns "You do not have the libertine package installed" and
+	// falls back to default fonts with different metrics, so line breaks and
+	// page counts of acmart documents differ from a build with the real fonts.
+	// The package is large (~1 GB), but nothing smaller in trixie carries all three.
+	// texlive-plain-generic supplies binhex.tex, which newtxmath \inputs; with
+	// --no-install-recommends nothing else pulls it in, and the build stops with
+	// "File `binhex.tex' not found" as soon as the fonts above are present.
+	"postCreateCommand": "sudo chown -R vscode:vscode /home/vscode/.claude && git config core.hooksPath .githooks && sudo apt-get update && sudo apt-get install -y --no-install-recommends linux-perf pandoc poppler-utils texlive-latex-base texlive-latex-recommended texlive-latex-extra texlive-science texlive-publishers texlive-fonts-recommended texlive-fonts-extra texlive-plain-generic lmodern latexmk git-lfs libgmp-dev libmpfr-dev libblas-dev liblapack-dev python3-maturin nodejs npm && pipx install uv && git lfs install && git lfs pull && git submodule update --init --recursive && pip install -r requirements.txt && (cd cyclosynth && rm -f target/wheels/*.whl && PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1 maturin build --release && pip install target/wheels/*.whl) && npm install -g @anthropic-ai/claude-code",
 	// On a GPU host, replace the --index-url below with a CUDA-enabled PyTorch build,
 	// e.g.: pip install torch --index-url https://download.pytorch.org/whl/cu121
 	//"postCreateCommand": "sudo apt-get update && sudo apt-get install -y linux-perf pandoc texlive-latex-base texlive-latex-recommended texlive-latex-extra git-lfs && git lfs install && git lfs pull && pip install -r requirements.txt --extra-index-url https://download.pytorch.org/whl/cpu && pip install -e tableau/",
