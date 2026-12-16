@@ -108,7 +108,7 @@
 	// python feature's installTools. Both of these run early, ahead of the pip
 	// and npm steps that have aborted this chain before.
 	// poppler-utils supplies pdftotext and pdftoppm, for reading the PDFs in
-	// related/ and journal-paper/related/ -- cited papers get consulted
+	// /workspaces/other-code/related/ -- cited papers get consulted
 	// directly when checking this paper's numbers against their sources, and
 	// without pdftoppm the editor-side PDF reader cannot render a page either.
 	// Neither binary is in the base image, and --no-install-recommends below
