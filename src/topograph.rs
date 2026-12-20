@@ -814,6 +814,49 @@ mod tests {
         crate::node::Node::set_magic_routing(true);
     }
 
+    /// A Y operator whose shared root is busy falls back to one same-row side root per data
+    /// node (`Scheduler::root_nodes`). A* routes from the first and reaches the second only by
+    /// adjacency, so every side root of a qubit's X node must neighbour every one of its Z node.
+    #[test]
+    fn y_side_roots_are_adjacent() {
+        for (magic, rows) in
+            [(false, 0), (false, 1), (true, 0), (true, 1), (true, 2), (true, 3), (true, 4)]
+        {
+            for n in [4, 10, 51, 100, 129, 225] {
+                let mut topo = TopoGraph::new();
+                topo.set_topo(n, &"dummy".to_string(), &"".to_string(), &0, magic, rows, false);
+                let side = |id: u16| -> Vec<u16> {
+                    let node = topo.node(id);
+                    node.nbs_slice()
+                        .iter()
+                        .copied()
+                        .filter(|&nb| {
+                            let b = topo.node(nb);
+                            b.is_routing() && b.pos.0 != node.pos.0 && b.pos.1 == node.pos.1
+                        })
+                        .collect()
+                };
+                for (q, &[x, z]) in topo.data_ids.iter().enumerate() {
+                    if x == u16::MAX || z == u16::MAX {
+                        continue;
+                    }
+                    for a in side(x) {
+                        for b in side(z) {
+                            assert!(
+                                topo.node(a).nbs_slice().contains(&b),
+                                "magic routing {magic}, {rows} rows, {n} qubits: qubit {q} side \
+                                 roots {} and {} are not adjacent",
+                                topo.label(a),
+                                topo.label(b)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        crate::node::Node::set_magic_routing(true);
+    }
+
     #[test]
     fn bus_routing_topo_has_bus_qubits() {
         let mut topo = TopoGraph::new();

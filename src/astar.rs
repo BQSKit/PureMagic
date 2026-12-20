@@ -10,9 +10,11 @@ pub(crate) enum PathResult {
     PathFound(Option<TreeGraph>),
 }
 
-/// Number of buckets in the bucket-queue (Dial's algorithm).
-/// f_cost = g + h ≤ 2 × grid_diameter ≈ 112, so 256 gives ample headroom.
-const BUCKET_COUNT: usize = 256;
+/// Initial number of buckets in the bucket-queue (Dial's algorithm). Buckets are indexed by
+/// f-cost directly and the array grows when a search pushes a larger one, so detours around
+/// busy patches can never wrap around and break the pop order. The largest f-cost seen across
+/// the paper's runs is 143.
+const INITIAL_BUCKETS: usize = 256;
 
 /// Uses a generation-counter (`epoch`) to avoid O(N) array resets between calls: a
 /// node slot is valid iff its stored `open_epochs`/`closed_epochs` matches the current epoch.
@@ -27,6 +29,8 @@ pub(crate) struct AStar {
     epoch: u32,
     buckets: Vec<Vec<u16>>,
     bucket_min: usize,
+    /// Highest bucket pushed this search: pops stop past it, and the next search clears up to it.
+    bucket_max: usize,
     pub n_calls: usize,
     /// The ready magic node the last successful search consumed.
     pub(crate) last_magic_id: u16,
@@ -44,8 +48,9 @@ impl AStar {
             open_epochs: vec![0; n_nodes],
             closed_epochs: vec![0; n_nodes],
             epoch: 0,
-            buckets: vec![Vec::new(); BUCKET_COUNT],
+            buckets: vec![Vec::new(); INITIAL_BUCKETS],
             bucket_min: 0,
+            bucket_max: 0,
             n_calls: 0,
             last_magic_id: u16::MAX,
             last_path: Vec::new(),
@@ -55,17 +60,23 @@ impl AStar {
 
     #[inline(always)]
     fn bucket_push(&mut self, f_cost: u32, node_id: u16) {
-        let bucket_idx = (f_cost as usize) % BUCKET_COUNT;
+        let bucket_idx = f_cost as usize;
+        if bucket_idx >= self.buckets.len() {
+            self.buckets.resize_with(bucket_idx + 1, Vec::new);
+        }
         self.buckets[bucket_idx].push(node_id);
         if bucket_idx < self.bucket_min {
             self.bucket_min = bucket_idx;
+        }
+        if bucket_idx > self.bucket_max {
+            self.bucket_max = bucket_idx;
         }
     }
 
     #[inline(always)]
     fn bucket_pop(&mut self, epoch: u32) -> Option<u16> {
         loop {
-            if self.bucket_min >= BUCKET_COUNT {
+            if self.bucket_min > self.bucket_max {
                 return None;
             }
             if let Some(node_id) = self.buckets[self.bucket_min].pop() {
@@ -97,10 +108,11 @@ impl AStar {
         }
         let epoch = self.epoch;
 
-        for b in &mut self.buckets {
+        for b in &mut self.buckets[..=self.bucket_max] {
             b.clear();
         }
         self.bucket_min = 0;
+        self.bucket_max = 0;
 
         // Seed from the first root; other roots (Y-gate pairs) are stitched in later by finish_path.
         let root_id = root_ids[0];
@@ -176,6 +188,27 @@ impl AStar {
         used: &mut Vec<bool>, plotting: bool,
     ) -> PathResult {
         if !plotting {
+            // The search starts from the first root only. A Y operator whose shared root is
+            // busy has a second root, one per data node, and the route reaches it only by
+            // adjacency: both are same-row side nbs of the qubit's X and Z nodes, which the
+            // layouts always put next to each other (topograph's `y_side_roots_are_adjacent`).
+            #[cfg(debug_assertions)]
+            if root_ids.len() > 1 {
+                let mut path = vec![magic_id];
+                let mut c = magic_id;
+                while self.parent[c as usize] != u16::MAX {
+                    c = self.parent[c as usize];
+                    path.push(c);
+                }
+                for &r in &root_ids[1..] {
+                    debug_assert!(
+                        path.contains(&r)
+                            || topo.node(r).nbs_slice().iter().any(|nb| path.contains(nb)),
+                        "second root {} is not adjacent to the A* route",
+                        topo.label(r)
+                    );
+                }
+            }
             used[magic_id as usize] = true;
             let mut curr = magic_id;
             loop {
@@ -313,6 +346,19 @@ mod tests {
     use super::*;
     use crate::node::{Node, NodeType};
     use crate::topograph::TopoGraph;
+
+    /// f-costs past the initial bucket count must keep their order rather than wrap around.
+    #[test]
+    fn bucket_queue_orders_large_f_costs() {
+        let mut a = AStar::new(4);
+        a.epoch = 1;
+        a.bucket_push(300, 0);
+        a.bucket_push(5, 1);
+        a.bucket_push(260, 2);
+        a.bucket_push(1000, 3);
+        let popped: Vec<u16> = std::iter::from_fn(|| a.bucket_pop(1)).collect();
+        assert_eq!(popped, vec![1, 2, 0, 3]);
+    }
 
     #[test]
     fn manhattan_dist_same_point() {
