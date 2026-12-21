@@ -229,10 +229,19 @@ impl ScheduleStats {
     }
 }
 
-/// Tallies of `--compare-mehlhorn`: the search's figures first, Mehlhorn's second.
-/// Tree sizes count patches, terminals included, over calls where both found a tree.
+/// Tallies of `--compare-mehlhorn`, kept apart for the trees precomputed before
+/// scheduling (on the empty layout, once) and the calls made while scheduling, which are
+/// the ones the real-time budget applies to.
 #[derive(Debug, Default)]
 pub(crate) struct MehlhornComparison {
+    per_cycle: MehlhornTally,
+    precomputed: MehlhornTally,
+}
+
+/// One set of tallies: the search's figures first, Mehlhorn's second. Tree sizes count
+/// patches, terminals included, over calls where both found a tree.
+#[derive(Debug, Default)]
+pub(crate) struct MehlhornTally {
     calls: u64,
     both: u64,
     search_only: u64,
@@ -614,13 +623,15 @@ impl Scheduler {
         if root_ids.is_empty() {
             return None;
         }
-        self.steiner_tree(&root_ids, pp.gate_type)
+        self.steiner_tree(&root_ids, pp.gate_type, true)
     }
 
     /// The search's Steiner tree. Under `--compare-mehlhorn`, Mehlhorn's algorithm also
     /// runs on the same state, alternately before and after it, and the two are tallied.
     /// The search's tree is the one used, so the schedule is unchanged.
-    fn steiner_tree(&mut self, root_ids: &Vec<u16>, gate_type: GateType) -> Option<TreeGraph> {
+    fn steiner_tree(
+        &mut self, root_ids: &Vec<u16>, gate_type: GateType, precomputed: bool,
+    ) -> Option<TreeGraph> {
         let topo = &self.input.topo;
         let Some((mh, cmp)) = self.mehlhorn.as_mut() else {
             return self.stree_computation.compute(
@@ -632,6 +643,7 @@ impl Scheduler {
             );
         };
         use std::time::Instant;
+        let cmp = if precomputed { &mut cmp.precomputed } else { &mut cmp.per_cycle };
         let st = &mut self.stree_computation;
         let (ours, theirs, t_ours, t_theirs);
         if cmp.calls % 2 == 0 {
@@ -674,13 +686,23 @@ impl Scheduler {
         self.mehlhorn = Some((Mehlhorn::new(n_nodes), MehlhornComparison::default()));
     }
 
-    /// The comparison's tallies, one line, if it was enabled.
+    /// The comparison's tallies, a line for the calls made while scheduling and one for
+    /// the precomputed trees, if it was enabled.
     pub(crate) fn mehlhorn_comparison(&self) -> Option<String> {
         let (_, c) = self.mehlhorn.as_ref()?;
         Some(format!(
-            "Mehlhorn comparison: calls {}, both {}, search only {}, Mehlhorn only {}, \
+            "{}\n{}",
+            Self::tally_line("Mehlhorn comparison", &c.per_cycle),
+            Self::tally_line("Mehlhorn comparison, precomputed trees", &c.precomputed)
+        ))
+    }
+
+    fn tally_line(label: &str, c: &MehlhornTally) -> String {
+        format!(
+            "{}: calls {}, both {}, search only {}, Mehlhorn only {}, \
              tree patches {} vs {} (search larger {}, smaller {}), \
              patches visited {} vs {}, ns {} vs {}",
+            label,
             c.calls,
             c.both,
             c.search_only,
@@ -693,7 +715,7 @@ impl Scheduler {
             c.visited.1,
             c.ns.0,
             c.ns.1
-        ))
+        )
     }
 
     /// Fills `terminals_buf` from precomputed IDs. Returns false early if any terminal
@@ -1603,7 +1625,7 @@ impl Scheduler {
                 "should_precompute product {:?} reached Steiner path",
                 pp_id
             );
-            match self.steiner_tree(&root_ids, gate_type) {
+            match self.steiner_tree(&root_ids, gate_type, false) {
                 Some(tree) => PathResult::PathFound(Some(tree)),
                 None => PathResult::NoPath,
             }
