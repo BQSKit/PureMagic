@@ -8,6 +8,7 @@ mod frame;
 mod node;
 mod pauliproduct;
 mod scheduler;
+mod mehlhorn;
 mod steinertree;
 mod topograph;
 mod topograph_plotter;
@@ -54,6 +55,12 @@ struct Args {
     /// cycle's scheduling in ns, one per line, for worst-cycle analysis.
     #[arg(long)]
     cycle_times: bool,
+    /// Run Mehlhorn's Steiner tree approximation beside the scheduler's search at every
+    /// Steiner call, on the same state, and print a line comparing their tree sizes,
+    /// failures, patches visited and time. The search's trees are used, so the schedule
+    /// is unchanged.
+    #[arg(long)]
+    compare_mehlhorn: bool,
     /// Log scheduler actions to <CIRCUIT_FNAME>.sched_trace. Only populated in debug
     /// builds: the debug_sched!/info_sched! call sites are compiled out entirely in
     /// release builds, so a release build still creates the file but leaves it empty.
@@ -192,7 +199,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.cycle_times {
         sched.enable_cycle_times();
     }
+    if args.compare_mehlhorn {
+        sched.enable_mehlhorn_comparison();
+    }
     let (tot_lcycles, n_scheduled) = sched.sched_circuit()?;
+    if let Some(line) = sched.mehlhorn_comparison() {
+        println!("{}", line);
+    }
     if args.cycle_times {
         let stem =
             std::path::Path::new(&circuit_fname).file_stem().unwrap().to_string_lossy().to_string();

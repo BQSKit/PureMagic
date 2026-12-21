@@ -6,6 +6,7 @@ use crate::debug_sched;
 use crate::fn_timer;
 use crate::frame::{Added, CorrectionFrame, Pass, sorted};
 use crate::info_sched;
+use crate::mehlhorn::Mehlhorn;
 use crate::node::NodeType;
 use crate::pauliproduct::{GateType, Operator, PauliProduct};
 use crate::steinertree::SteinerTree;
@@ -228,6 +229,21 @@ impl ScheduleStats {
     }
 }
 
+/// Tallies of `--compare-mehlhorn`: the search's figures first, Mehlhorn's second.
+/// Tree sizes count patches, terminals included, over calls where both found a tree.
+#[derive(Debug, Default)]
+pub(crate) struct MehlhornComparison {
+    calls: u64,
+    both: u64,
+    search_only: u64,
+    mehlhorn_only: u64,
+    patches: (u64, u64),
+    larger: u64,
+    smaller: u64,
+    visited: (u64, u64),
+    ns: (u64, u64),
+}
+
 /// Read-only inputs grouped so methods can borrow `input` and mutable state
 /// fields simultaneously without conflicting borrows.
 pub(crate) struct SchedulerInput {
@@ -291,6 +307,9 @@ pub(crate) struct Scheduler {
     pub(crate) corr: CorrectionStats,
     pub(crate) correction_gates_emitted: usize,
     pub(crate) stree_computation: SteinerTree,
+    /// Mehlhorn's algorithm, run beside the search at every Steiner call under
+    /// `--compare-mehlhorn`; see `MehlhornComparison`.
+    mehlhorn: Option<(Mehlhorn, MehlhornComparison)>,
     pub(crate) astar: AStar,
     no_t_failures: bool,
     record_cultivation_dist: bool,
@@ -403,6 +422,7 @@ impl Scheduler {
             corr: CorrectionStats::default(),
             correction_gates_emitted: 0,
             stree_computation: SteinerTree::new(n_nodes),
+            mehlhorn: None,
             astar: AStar::new(n_nodes),
             no_t_failures,
             record_cultivation_dist,
@@ -594,13 +614,86 @@ impl Scheduler {
         if root_ids.is_empty() {
             return None;
         }
-        self.stree_computation.compute(
-            &self.input.topo,
-            &self.used,
-            &root_ids,
-            &self.terminals_buf,
-            pp.gate_type,
-        )
+        self.steiner_tree(&root_ids, pp.gate_type)
+    }
+
+    /// The search's Steiner tree. Under `--compare-mehlhorn`, Mehlhorn's algorithm also
+    /// runs on the same state, alternately before and after it, and the two are tallied.
+    /// The search's tree is the one used, so the schedule is unchanged.
+    fn steiner_tree(&mut self, root_ids: &Vec<u16>, gate_type: GateType) -> Option<TreeGraph> {
+        let topo = &self.input.topo;
+        let Some((mh, cmp)) = self.mehlhorn.as_mut() else {
+            return self.stree_computation.compute(
+                topo,
+                &self.used,
+                root_ids,
+                &self.terminals_buf,
+                gate_type,
+            );
+        };
+        use std::time::Instant;
+        let st = &mut self.stree_computation;
+        let (ours, theirs, t_ours, t_theirs);
+        if cmp.calls % 2 == 0 {
+            let t0 = Instant::now();
+            ours = st.compute(topo, &self.used, root_ids, &self.terminals_buf, gate_type);
+            let t1 = Instant::now();
+            theirs = mh.compute(topo, &self.used, root_ids, &self.terminals_buf, gate_type);
+            (t_ours, t_theirs) = (t1 - t0, t1.elapsed());
+        } else {
+            let t0 = Instant::now();
+            theirs = mh.compute(topo, &self.used, root_ids, &self.terminals_buf, gate_type);
+            let t1 = Instant::now();
+            ours = st.compute(topo, &self.used, root_ids, &self.terminals_buf, gate_type);
+            (t_theirs, t_ours) = (t1 - t0, t1.elapsed());
+        }
+        cmp.calls += 1;
+        cmp.ns.0 += t_ours.as_nanos() as u64;
+        cmp.ns.1 += t_theirs.as_nanos() as u64;
+        cmp.visited.0 += st.n_visited as u64;
+        cmp.visited.1 += mh.n_visited as u64;
+        match (&ours, &theirs) {
+            (Some(a), Some(b)) => {
+                let (na, nb) = (a.iter_nodes().count(), b.iter_nodes().count());
+                cmp.both += 1;
+                cmp.patches.0 += na as u64;
+                cmp.patches.1 += nb as u64;
+                cmp.larger += (na > nb) as u64;
+                cmp.smaller += (na < nb) as u64;
+            }
+            (Some(_), None) => cmp.search_only += 1,
+            (None, Some(_)) => cmp.mehlhorn_only += 1,
+            (None, None) => {}
+        }
+        ours
+    }
+
+    /// Runs Mehlhorn's algorithm beside the search at every Steiner call.
+    pub(crate) fn enable_mehlhorn_comparison(&mut self) {
+        let n_nodes = self.input.topo.n_nodes;
+        self.mehlhorn = Some((Mehlhorn::new(n_nodes), MehlhornComparison::default()));
+    }
+
+    /// The comparison's tallies, one line, if it was enabled.
+    pub(crate) fn mehlhorn_comparison(&self) -> Option<String> {
+        let (_, c) = self.mehlhorn.as_ref()?;
+        Some(format!(
+            "Mehlhorn comparison: calls {}, both {}, search only {}, Mehlhorn only {}, \
+             tree patches {} vs {} (search larger {}, smaller {}), \
+             patches visited {} vs {}, ns {} vs {}",
+            c.calls,
+            c.both,
+            c.search_only,
+            c.mehlhorn_only,
+            c.patches.0,
+            c.patches.1,
+            c.larger,
+            c.smaller,
+            c.visited.0,
+            c.visited.1,
+            c.ns.0,
+            c.ns.1
+        ))
     }
 
     /// Fills `terminals_buf` from precomputed IDs. Returns false early if any terminal
@@ -1510,13 +1603,7 @@ impl Scheduler {
                 "should_precompute product {:?} reached Steiner path",
                 pp_id
             );
-            match self.stree_computation.compute(
-                &self.input.topo,
-                &self.used,
-                &root_ids,
-                &self.terminals_buf,
-                gate_type,
-            ) {
+            match self.steiner_tree(&root_ids, gate_type) {
                 Some(tree) => PathResult::PathFound(Some(tree)),
                 None => PathResult::NoPath,
             }

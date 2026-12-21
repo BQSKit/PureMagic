@@ -29,7 +29,6 @@ use std::collections::VecDeque;
 /// once the roots are connected: the first of them not in the tree, joined by its chain
 /// as a leaf.
 pub(crate) struct SteinerTree {
-    n_nodes: usize,
     visited: Vec<u16>,
     parent: Vec<u16>,
     merge_edges: Vec<(u16, u16)>,
@@ -44,12 +43,13 @@ pub(crate) struct SteinerTree {
     root_parent: Vec<u16>,
     queue: VecDeque<u16>,
     pub n_calls: usize,
+    /// Patches the last call took off the queue, over both of its searches.
+    pub n_visited: usize,
 }
 
 impl SteinerTree {
     pub(crate) fn new(n_nodes: usize) -> Self {
         SteinerTree {
-            n_nodes: n_nodes,
             visited: vec![0; n_nodes],
             parent: vec![0; n_nodes],
             merge_edges: Vec::new(),
@@ -61,6 +61,7 @@ impl SteinerTree {
             root_parent: vec![0; n_nodes],
             queue: VecDeque::with_capacity(n_nodes),
             n_calls: 0,
+            n_visited: 0,
         }
     }
 
@@ -76,6 +77,13 @@ impl SteinerTree {
         self.merge_edges.clear();
         self.ready_seen.clear();
         self.claimed = None;
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<u16> {
+        let v = self.queue.pop_front();
+        self.n_visited += v.is_some() as usize;
+        v
     }
 
     /// The root whose wavefront first reached `node_id` in this search, if any.
@@ -168,6 +176,7 @@ impl SteinerTree {
             terminal_nodes.iter().map(|id| topo.label(*id)).collect::<Vec<_>>()
         );
         self.n_calls += 1;
+        self.n_visited = 0;
         let tree = self.search(topo, used, root_ids, terminal_nodes, gate_type, true);
         if tree.is_none() && self.claimed.is_some() {
             // The claimed patch may have blocked the only way between two roots.
@@ -216,7 +225,7 @@ impl SteinerTree {
                             tree.add_edge(p, c);
                             Some(c)
                         }
-                        None => match self.queue.pop_front() {
+                        None => match self.pop() {
                             // Search on for a ready patch.
                             Some(node_id) => {
                                 n_merges = self.expand_nbs(
@@ -237,7 +246,7 @@ impl SteinerTree {
                         Some(c) => Some(c),
                         None => {
                             // Search on for a ready patch outside the tree.
-                            match self.queue.pop_front() {
+                            match self.pop() {
                                 Some(node_id) => {
                                     n_merges = self.expand_nbs(
                                         node_id,
@@ -271,7 +280,7 @@ impl SteinerTree {
                 );
                 return Some(tree);
             }
-            let Some(node_id) = self.queue.pop_front() else {
+            let Some(node_id) = self.pop() else {
                 return None;
             };
             debug_sched!(
@@ -289,7 +298,7 @@ impl SteinerTree {
     fn init_bfs(
         &mut self, root_ids: &[u16], terminal_nodes: &[u16], topo: &TopoGraph,
     ) -> (TreeGraph, Option<u16>) {
-        let mut tree = TreeGraph::new(self.n_nodes);
+        let tree = Self::root_tree(root_ids, terminal_nodes, topo);
         let mut cultivator: Option<u16> = None;
         for root_id in root_ids {
             self.set_visited(*root_id, *root_id, *root_id);
@@ -297,9 +306,6 @@ impl SteinerTree {
             self.queue.push_back(*root_id);
             let root = topo.node(*root_id);
             debug_sched!("      {}", format!("root node {}", topo.label(*root_id)).green());
-            if !tree.contains_node(root.id) {
-                tree.add_node(root, topo.label(*root_id));
-            }
             if cultivator.is_none()
                 && root.node_type == NodeType::Magic
                 && topo.cultivation_times[*root_id as usize] == 0
@@ -309,6 +315,21 @@ impl SteinerTree {
                     "      {}",
                     format!("found root cultivator {}", topo.label(cultivator.unwrap())).green()
                 );
+            }
+        }
+        (tree, cultivator)
+    }
+
+    /// The roots, each joined to the terminals beside it, with duplicate edges from
+    /// adjacent roots removed: where every Steiner tree for these roots starts.
+    pub(crate) fn root_tree(
+        root_ids: &[u16], terminal_nodes: &[u16], topo: &TopoGraph,
+    ) -> TreeGraph {
+        let mut tree = TreeGraph::new(topo.n_nodes);
+        for root_id in root_ids {
+            let root = topo.node(*root_id);
+            if !tree.contains_node(root.id) {
+                tree.add_node(root, topo.label(*root_id));
             }
             for nb_id in topo.node(*root_id).nbs_slice().iter() {
                 let nb = topo.node(*nb_id);
@@ -321,12 +342,12 @@ impl SteinerTree {
             }
         }
         tree.remove_double_edges();
-        (tree, cultivator)
+        tree
     }
 
     /// Attaches terminal data nodes not yet in `tree` via a same-row routing nb.
     /// Returns `Some(())` on success, or `None` if any terminal cannot be connected.
-    fn attach_missing_terminals(
+    pub(crate) fn attach_missing_terminals(
         terminal_nodes: &[u16], topo: &TopoGraph, tree: &mut TreeGraph, cultivator: Option<u16>,
     ) -> Option<()> {
         for &tid in terminal_nodes.iter() {
