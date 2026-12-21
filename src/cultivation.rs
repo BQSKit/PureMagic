@@ -26,6 +26,8 @@ pub(crate) struct CultivationManager {
     pub(crate) magic_node_positions: Vec<(f32, f32)>,
     /// Sorted by x for binary-search pruning in A* heuristic.
     pub(crate) ready_magic_positions: Vec<(f32, f32)>,
+    /// Node ids of the patches holding a ready state at the start of the lcycle.
+    pub(crate) ready_magic_ids: Vec<u16>,
     /// Length of the attempt that produced each node's ready state, indexed by
     /// topology node id; charged to `yield_stats` when the state is used.
     done_len: Vec<i32>,
@@ -64,6 +66,7 @@ impl CultivationManager {
             magic_node_ids: Vec::new(),
             magic_node_positions: Vec::new(),
             ready_magic_positions: Vec::new(),
+            ready_magic_ids: Vec::new(),
             done_len: Vec::new(),
             yield_stats: YieldStats::default(),
         }
@@ -210,6 +213,7 @@ impl CultivationManager {
         let mut n_ready = 0;
         let mut cultivation_time_index = 0;
         self.ready_magic_positions.clear();
+        self.ready_magic_ids.clear();
         for i in 0..self.magic_node_ids.len() {
             let id = self.magic_node_ids[i];
             if used[id as usize] {
@@ -247,6 +251,7 @@ impl CultivationManager {
             if topo.cultivation_times[id as usize] == 0 {
                 n_ready += 1;
                 self.ready_magic_positions.push(self.magic_node_positions[i]);
+                self.ready_magic_ids.push(id);
             }
         }
         self.ready_magic_positions

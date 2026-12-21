@@ -98,6 +98,11 @@ impl AStar {
         ready_magic_positions: &[(f32, f32)], plotting: bool,
     ) -> PathResult {
         self.n_calls += 1;
+        // The patch whose state is consumed joins the merge on one side only. A ready root
+        // can supply it only when it is the sole root and joins a single terminal edge: a
+        // Y operator's roots join two edges, or join each other.
+        let root_magic_ok = root_ids.len() == 1 && terminal_ids.len() == 1;
+        let usable = |id: u16| root_magic_ok || !root_ids.contains(&id);
         // Bump epoch to invalidate stale per-node state in O(1).
         // On the rare u32 wrap-around, reset epoch arrays to restore the invariant.
         self.epoch = self.epoch.wrapping_add(1);
@@ -134,7 +139,11 @@ impl AStar {
                 (node.node_type, topo.cultivation_times[node_id as usize], node.n_nbs as usize)
             };
 
-            if node_type == NodeType::Magic && cultivation_time == 0 && !used[node_id as usize] {
+            if node_type == NodeType::Magic
+                && cultivation_time == 0
+                && !used[node_id as usize]
+                && usable(node_id)
+            {
                 self.last_magic_id = node_id;
                 return self.finish_path(node_id, root_ids, terminal_ids, topo, used, plotting);
             }
@@ -157,7 +166,7 @@ impl AStar {
                     continue;
                 }
                 // Early-exit: a ready magic nb is optimal here since g+1 is the minimum reachable cost.
-                if nb_type == NodeType::Magic && nb_cultivation == 0 {
+                if nb_type == NodeType::Magic && nb_cultivation == 0 && usable(nb_id) {
                     self.parent[nb_id as usize] = node_id;
                     self.open_epochs[nb_id as usize] = epoch;
                     self.last_magic_id = nb_id;
@@ -474,6 +483,59 @@ mod tests {
                 PathResult::NoPath | PathResult::PathFound(_) => {}
             }
         }
+    }
+
+    #[test]
+    fn y_operator_does_not_take_a_state_from_its_own_roots() {
+        // A Y operator with a root beside each edge joins both roots, so a ready state in
+        // either would be joined on two sides. With both roots the only ready patches, A*
+        // must find no state, and with a third ready patch it must take that one.
+        Node::set_magic_routing(true);
+        let mut topo = TopoGraph::new();
+        topo.set_topo(16, &"dummy".to_string(), &"".to_string(), &0, true, 1, false);
+        let n_nodes = topo.n_nodes;
+        let side = |topo: &TopoGraph, id: u16| -> Option<u16> {
+            let node = topo.node(id);
+            node.nbs_slice().iter().copied().find(|&nb| {
+                let b = topo.node(nb);
+                b.is_routing() && b.pos.0 != node.pos.0 && b.pos.1 == node.pos.1
+            })
+        };
+        let magic_ids: Vec<u16> =
+            topo.iter_nodes().filter(|n| n.node_type == NodeType::Magic).map(|n| n.id).collect();
+        let mut n_checked = 0;
+        for q in 0..16usize {
+            let [x, z] = topo.data_ids[q];
+            let (Some(rx), Some(rz)) = (side(&topo, x), side(&topo, z)) else { continue };
+            if rx == rz {
+                continue;
+            }
+            let roots = [rx, rz];
+            let other = *magic_ids.iter().find(|&&m| !roots.contains(&m)).unwrap();
+            for with_other in [false, true] {
+                for &id in &magic_ids {
+                    let ready = roots.contains(&id) || (with_other && id == other);
+                    topo.cultivation_times[id as usize] = if ready { 0 } else { 5 };
+                }
+                let mut ready: Vec<(f32, f32)> = roots.iter().map(|&r| topo.node(r).pos).collect();
+                if with_other {
+                    ready.push(topo.node(other).pos);
+                }
+                ready.sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+                let mut astar = AStar::new(n_nodes);
+                let mut used = vec![false; n_nodes];
+                let result = astar.compute(&[x, z], &roots, &topo, &mut used, &ready, false);
+                if with_other {
+                    if let PathResult::PathFound(_) = result {
+                        assert_eq!(astar.last_magic_id, other);
+                    }
+                } else {
+                    assert!(matches!(result, PathResult::NoPath));
+                }
+            }
+            n_checked += 1;
+        }
+        assert!(n_checked > 0);
     }
 
     #[test]

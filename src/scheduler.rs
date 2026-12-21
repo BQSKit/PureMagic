@@ -969,10 +969,14 @@ impl Scheduler {
         );
         if self.pp_paths.is_empty() {
             if n_avail_magic > 0 {
-                // Only panic when T gates couldn't consume available magic; pending Cliffords
-                // whose correction S gate emission failed will simply retry next lcycle.
+                // Only panic when T gates couldn't consume available magic and nothing can
+                // change: pending Cliffords whose correction S gate emission failed retry next
+                // lcycle, and a T gate whose only ready states sit in its own roots (where a
+                // state cannot be injected, since the patch would be joined on two sides)
+                // waits for a cultivating patch to finish.
                 let has_pending_t = self.pps_pending.iter().any(|pp| pp.gate_type.is_t());
-                if has_pending_t {
+                let topo = &self.input.topo;
+                if has_pending_t && !(0..topo.n_nodes as u16).any(|id| topo.is_cultivating(id)) {
                     panic!(
                         "{}",
                         format!(
@@ -1473,6 +1477,21 @@ impl Scheduler {
         let gate_type = pp.gate_type;
         // The frame may have widened or narrowed it.
         let n_operators = self.executed_ops(pp_id).len();
+        // A search with no ready state it could take fails only after covering every free
+        // patch it can reach, so check first. A state counts if no earlier product this
+        // lcycle has used its patch, and it is not in one of the gate's roots, where it
+        // could not be injected (the patch would be joined on two sides), unless that root
+        // is the only one and joins a single terminal edge.
+        if gate_type.is_t() {
+            let roots_usable = root_ids.len() == 1 && self.terminals_buf.len() == 1;
+            let used = &self.used;
+            if !self.cultivation.ready_magic_ids.iter().any(|&id| {
+                !used[id as usize] && (roots_usable || !root_ids.contains(&id))
+            }) {
+                info_sched!("    Cannot schedule {}: no usable ready magic state", pp_id);
+                return PathResult::NoPath;
+            }
+        }
         let result = if gate_type.is_t() && n_operators == 1 {
             self.astar.compute(
                 &self.terminals_buf[..],

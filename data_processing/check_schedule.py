@@ -25,7 +25,9 @@ itself. It checks:
   6. magic states: every T gate takes its state from a magic patch at the
      root of its path, and that patch was used by no path during the
      cultivation attempt that produced the state, so no state is consumed
-     twice or produced while the patch was busy
+     twice or produced while the patch was busy. The patch holding the state
+     joins the merge on one side only, like a data patch: the product's other
+     patches stay connected without it, so no path has to run through it
   7. completeness: every product in the circuit is scheduled, T gates once
   8. qubits: no two products that touch a qubit overlap in time. Circuit
      products are ordered by check 5, but injected corrections and products
@@ -99,6 +101,20 @@ def executed_ops(terms, node_qubit):
 # W, the product of owed S_P, satisfies U = W V for the ideal circuit U and the
 # executed one V. A rotation about Q then runs about W^dag Q W, so Q is
 # conjugated by the oldest owed correction first. Signs are dropped.
+
+
+def connected(ns, adj):
+    """Whether the patches `ns` form one connected piece of the layout."""
+    if not ns:
+        return True
+    seen, stack = set(), [next(iter(ns))]
+    while stack:
+        u = stack.pop()
+        if u in seen:
+            continue
+        seen.add(u)
+        stack.extend(adj[u] & ns - seen)
+    return seen == ns
 
 
 def commutes(a, b):
@@ -598,6 +614,12 @@ def main():
                 err(
                     "magic",
                     f"T product {pid}: consumed a state with attempt length {length}",
+                )
+            elif not connected(set(nodes) - {magic}, both):
+                err(
+                    "magic",
+                    f"T product {pid} at cycle {lc}: its path runs through "
+                    f"{label[magic]}, the patch whose state it consumes",
                 )
             else:
                 # the last use before this cycle (the list is sorted)

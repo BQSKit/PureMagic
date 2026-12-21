@@ -7,24 +7,41 @@ use crate::treegraph::TreeGraph;
 use colored::Colorize;
 use std::collections::VecDeque;
 
-/// True when a nb qualifies as the magic-state cultivator for a T gate: gate is T, no
-/// cultivator found yet, and the node is ready (cultivation_time == 0).
-#[inline]
-fn is_cultivator_candidate(
-    gate_type: GateType, cultivator: Option<u16>, cultivation_time: i32,
-) -> bool {
-    gate_type.is_t() && cultivator.is_none() && cultivation_time == 0
-}
-
 /// State for greedy multi-source BFS Steiner tree computation.
 ///
 /// `visited[node_id]` is the root that first reached that node, so two different roots
-/// meeting there signals a new path. `paths[root_id]` lists roots reachable from `root_id`;
-/// the total count is compared against `reqd_paths = n*(n-1)` for n roots.
+/// meeting there signals a new path. It is valid only where `stamp[node_id]` equals the
+/// current `generation`, so a call never resets the per-node arrays. The roots that are
+/// already connected form the sets of a union-find over root ids (`root_parent`), and the
+/// search is complete after `n - 1` merges for n roots.
+///
+/// The search records only each patch's BFS `parent` and the edges where two root sets
+/// met (`merge_edges`). Once the roots are connected the tree is built from those edges
+/// and the BFS chains that lead from their ends back to the roots. That is exactly the
+/// part of the full BFS forest that trimming would keep, so no search-wide tree is built
+/// or trimmed.
+///
+/// For a T gate the search first claims the first ready magic patch it reaches as the
+/// cultivator (`claimed`) and routes around it, so that routes do not discard other
+/// ready states for nothing. On a crowded layout that patch can be the only way between
+/// two roots. If that search fails, a second one notes every ready patch it reaches
+/// (`ready_seen`), routes through them like any other patch, and chooses the cultivator
+/// once the roots are connected: the first of them not in the tree, joined by its chain
+/// as a leaf.
 pub(crate) struct SteinerTree {
     n_nodes: usize,
-    visited: Vec<Option<u16>>,
-    paths: Vec<Vec<u16>>,
+    visited: Vec<u16>,
+    parent: Vec<u16>,
+    merge_edges: Vec<(u16, u16)>,
+    /// Ready magic patches reached, in order, with the patch they were reached from.
+    ready_seen: Vec<(u16, u16)>,
+    /// Whether this search claims the first ready patch it reaches.
+    claim_early: bool,
+    /// The claimed cultivator and the patch it was reached from.
+    claimed: Option<(u16, u16)>,
+    stamp: Vec<u32>,
+    generation: u32,
+    root_parent: Vec<u16>,
     queue: VecDeque<u16>,
     pub n_calls: usize,
 }
@@ -33,19 +50,111 @@ impl SteinerTree {
     pub(crate) fn new(n_nodes: usize) -> Self {
         SteinerTree {
             n_nodes: n_nodes,
-            visited: vec![None; n_nodes],
-            paths: vec![Vec::with_capacity(n_nodes); n_nodes],
+            visited: vec![0; n_nodes],
+            parent: vec![0; n_nodes],
+            merge_edges: Vec::new(),
+            ready_seen: Vec::new(),
+            claim_early: false,
+            claimed: None,
+            stamp: vec![0; n_nodes],
+            generation: 0,
+            root_parent: vec![0; n_nodes],
             queue: VecDeque::with_capacity(n_nodes),
             n_calls: 0,
         }
     }
 
+    /// Starts a new search in O(1): bumping the generation invalidates every `visited`
+    /// entry. The stamps are reset only when the counter wraps.
     pub(crate) fn clear(&mut self) {
-        self.visited.fill(None);
-        for path in self.paths.iter_mut() {
-            path.clear();
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            self.stamp.fill(0);
+            self.generation = 1;
         }
         self.queue.clear();
+        self.merge_edges.clear();
+        self.ready_seen.clear();
+        self.claimed = None;
+    }
+
+    /// The root whose wavefront first reached `node_id` in this search, if any.
+    #[inline]
+    fn visited_root(&self, node_id: u16) -> Option<u16> {
+        if self.stamp[node_id as usize] == self.generation {
+            Some(self.visited[node_id as usize])
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn set_visited(&mut self, node_id: u16, root_id: u16, parent_id: u16) {
+        self.visited[node_id as usize] = root_id;
+        self.parent[node_id as usize] = parent_id;
+        self.stamp[node_id as usize] = self.generation;
+    }
+
+    /// Adds `node_id` and its BFS chain back to its root, stopping where the chain joins
+    /// a part already in the tree.
+    fn add_chain(&self, topo: &TopoGraph, tree: &mut TreeGraph, mut node_id: u16) {
+        if !tree.contains_node(node_id) {
+            tree.add_node(topo.node(node_id), topo.label(node_id));
+        }
+        loop {
+            let parent_id = self.parent[node_id as usize];
+            if parent_id == node_id || tree.contains_edge(node_id, parent_id) {
+                return;
+            }
+            let joined = tree.contains_node(parent_id);
+            if !joined {
+                tree.add_node(topo.node(parent_id), topo.label(parent_id));
+            }
+            tree.add_edge(node_id, parent_id);
+            if joined {
+                return;
+            }
+            node_id = parent_id;
+        }
+    }
+
+    /// Builds the tree from the merge edges and the chains behind them.
+    fn build_tree(&self, topo: &TopoGraph, tree: &mut TreeGraph) {
+        for &(u, v) in &self.merge_edges {
+            self.add_chain(topo, tree, u);
+            self.add_chain(topo, tree, v);
+            tree.add_edge(u, v);
+        }
+    }
+
+    /// The first ready patch reached from `from` on that is not in the tree, joined to it
+    /// as a leaf by the chain behind it.
+    fn attach_cultivator(
+        &self, topo: &TopoGraph, tree: &mut TreeGraph, from: &mut usize,
+    ) -> Option<u16> {
+        while *from < self.ready_seen.len() {
+            let (m, p) = self.ready_seen[*from];
+            *from += 1;
+            if tree.contains_node(m) {
+                continue;
+            }
+            self.add_chain(topo, tree, p);
+            tree.add_node(topo.node(m), topo.label(m));
+            tree.add_edge(p, m);
+            return Some(m);
+        }
+        None
+    }
+
+    /// Representative of the set of roots connected to `root_id`, with path halving.
+    #[inline]
+    fn find_root(&mut self, mut root_id: u16) -> u16 {
+        while self.root_parent[root_id as usize] != root_id {
+            let grandparent = self.root_parent[self.root_parent[root_id as usize] as usize];
+            self.root_parent[root_id as usize] = grandparent;
+            root_id = grandparent;
+        }
+        root_id
     }
 
     /// Greedy BFS connecting all root nodes; returns a routing tree or None.
@@ -59,56 +168,118 @@ impl SteinerTree {
             terminal_nodes.iter().map(|id| topo.label(*id)).collect::<Vec<_>>()
         );
         self.n_calls += 1;
+        let tree = self.search(topo, used, root_ids, terminal_nodes, gate_type, true);
+        if tree.is_none() && self.claimed.is_some() {
+            // The claimed patch may have blocked the only way between two roots.
+            return self.search(topo, used, root_ids, terminal_nodes, gate_type, false);
+        }
+        tree
+    }
+
+    fn search(
+        &mut self, topo: &TopoGraph, used: &Vec<bool>, root_ids: &Vec<u16>,
+        terminal_nodes: &Vec<u16>, gate_type: GateType, claim_early: bool,
+    ) -> Option<TreeGraph> {
         self.clear();
-        // For n roots, every ordered pair (a,b) must be connected: n*(n-1) directed paths.
-        let n_paths_reqd = root_ids.len() * (root_ids.len() - 1);
-        debug_sched!("    Require {} paths", n_paths_reqd);
+        self.claim_early = claim_early && gate_type.is_t();
+        // n roots are all connected after n - 1 merges.
+        let n_merges_reqd = root_ids.len() - 1;
+        debug_sched!("    Require {} merges", n_merges_reqd);
 
-        let (mut tree, mut cultivator) = self.init_bfs(root_ids, terminal_nodes, topo);
-
-        let mut n_paths: usize = 0;
-        while let Some(node_id) = self.queue.pop_front() {
-            debug_sched!(
-                "      {}",
-                format!("Visit nbs of {}", topo.label(node_id)).bright_green()
-            );
-            (n_paths, cultivator) = self.expand_nbs(
-                node_id,
-                topo,
-                used,
-                n_paths_reqd,
-                gate_type,
-                cultivator,
-                n_paths,
-                &mut tree,
-            );
-            if n_paths == n_paths_reqd {
-                // T gates also need a ready cultivator before declaring success.
-                if gate_type.is_t() && cultivator.is_none() {
-                    continue;
+        let (mut tree, root_cultivator) = self.init_bfs(root_ids, terminal_nodes, topo);
+        // The patch whose state a T gate consumes is a terminal of the merge, joined on one
+        // side only. A ready root can be it only when nothing else attaches to it: with
+        // other roots, or more than one terminal, it would be joined on two sides. It is
+        // then routed through like any other patch, and its state is lost.
+        let root_cultivator = root_cultivator.filter(|&c| {
+            root_ids.len() == 1 && terminal_nodes.len() == 1 && tree.nbs(c).len() <= 1
+        });
+        let is_t = gate_type.is_t();
+        let mut n_merges: usize = 0;
+        let mut built = false;
+        let mut next_ready = 0;
+        loop {
+            if n_merges == n_merges_reqd {
+                if !built {
+                    self.build_tree(topo, &mut tree);
+                    built = true;
                 }
-                tree.root_node_id = if gate_type.is_t() {
-                    debug_sched!(
-                        "      {}",
-                        format!("tree complete, cultivator {}", topo.label(cultivator.unwrap()))
-                            .green()
-                    );
-                    Some(cultivator.unwrap())
+                let cultivator = if !is_t {
+                    None
+                } else if root_cultivator.is_some() {
+                    root_cultivator
+                } else if self.claim_early {
+                    match self.claimed {
+                        Some((c, p)) => {
+                            self.add_chain(topo, &mut tree, p);
+                            tree.add_node(topo.node(c), topo.label(c));
+                            tree.add_edge(p, c);
+                            Some(c)
+                        }
+                        None => match self.queue.pop_front() {
+                            // Search on for a ready patch.
+                            Some(node_id) => {
+                                n_merges = self.expand_nbs(
+                                    node_id,
+                                    topo,
+                                    used,
+                                    n_merges_reqd,
+                                    is_t,
+                                    n_merges,
+                                );
+                                continue;
+                            }
+                            None => return None,
+                        },
+                    }
                 } else {
-                    debug_sched!("      {}", "tree complete".green());
-                    Some(root_ids[0])
+                    match self.attach_cultivator(topo, &mut tree, &mut next_ready) {
+                        Some(c) => Some(c),
+                        None => {
+                            // Search on for a ready patch outside the tree.
+                            match self.queue.pop_front() {
+                                Some(node_id) => {
+                                    n_merges = self.expand_nbs(
+                                        node_id,
+                                        topo,
+                                        used,
+                                        n_merges_reqd,
+                                        is_t,
+                                        n_merges,
+                                    );
+                                    continue;
+                                }
+                                None => return None,
+                            }
+                        }
+                    }
                 };
+                tree.root_node_id = if is_t { cultivator } else { Some(root_ids[0]) };
+                debug_sched!("      {}", "tree complete".green());
                 let _n_trimmed = tree.trim_dangling_nodes();
                 debug_sched!("    Trimmed {} dangling nodes", _n_trimmed);
-                if Self::attach_missing_terminals(terminal_nodes, topo, &mut tree).is_none() {
+                if Self::attach_missing_terminals(terminal_nodes, topo, &mut tree, cultivator)
+                    .is_none()
+                {
                     return None;
                 }
                 #[cfg(debug_assertions)]
                 self.check_edges(topo, &tree);
+                debug_assert!(
+                    !is_t || tree.nbs(tree.root_node_id.unwrap()).len() == 1,
+                    "T gate's cultivator is joined on more than one side"
+                );
                 return Some(tree);
             }
+            let Some(node_id) = self.queue.pop_front() else {
+                return None;
+            };
+            debug_sched!(
+                "      {}",
+                format!("Visit nbs of {}", topo.label(node_id)).bright_green()
+            );
+            n_merges = self.expand_nbs(node_id, topo, used, n_merges_reqd, is_t, n_merges);
         }
-        None
     }
 
     /// Seeds the BFS queue with all root nodes, adds them to the tree, and
@@ -121,7 +292,8 @@ impl SteinerTree {
         let mut tree = TreeGraph::new(self.n_nodes);
         let mut cultivator: Option<u16> = None;
         for root_id in root_ids {
-            self.visited[*root_id as usize] = Some(*root_id);
+            self.set_visited(*root_id, *root_id, *root_id);
+            self.root_parent[*root_id as usize] = *root_id;
             self.queue.push_back(*root_id);
             let root = topo.node(*root_id);
             debug_sched!("      {}", format!("root node {}", topo.label(*root_id)).green());
@@ -155,13 +327,14 @@ impl SteinerTree {
     /// Attaches terminal data nodes not yet in `tree` via a same-row routing nb.
     /// Returns `Some(())` on success, or `None` if any terminal cannot be connected.
     fn attach_missing_terminals(
-        terminal_nodes: &[u16], topo: &TopoGraph, tree: &mut TreeGraph,
+        terminal_nodes: &[u16], topo: &TopoGraph, tree: &mut TreeGraph, cultivator: Option<u16>,
     ) -> Option<()> {
         for &tid in terminal_nodes.iter() {
             if !tree.contains_node(tid) {
                 let tid_pos = topo.node(tid).pos;
                 let conn = topo.node(tid).nbs_slice().iter().copied().find(|&nb_id| {
                     tree.contains_node(nb_id)
+                        && Some(nb_id) != cultivator
                         && topo.node(nb_id).is_routing()
                         && (topo.node(nb_id).pos.1 - tid_pos.1).abs() < 0.01
                 });
@@ -176,173 +349,72 @@ impl SteinerTree {
         Some(())
     }
 
-    /// Expands one BFS node: visits its routing nbs, merges root groups
-    /// when two groups meet, and tracks the first ready magic cultivator found.
+    /// Expands one BFS node: visits its routing nbs, notes the ready magic patches it
+    /// reaches for a T gate, and merges root sets when two of them meet.
     fn expand_nbs(
-        &mut self, node_id: u16, topo: &TopoGraph, used: &Vec<bool>, reqd_paths: usize,
-        gate_type: GateType, starting_cultivator: Option<u16>, n_start_paths: usize,
-        tree: &mut TreeGraph,
-    ) -> (usize, Option<u16>) {
+        &mut self, node_id: u16, topo: &TopoGraph, used: &Vec<bool>,
+        #[cfg_attr(not(debug_assertions), allow(unused_variables))] reqd_merges: usize, is_t: bool,
+        n_start_merges: usize,
+    ) -> usize {
         let node = topo.node(node_id);
-        let curr_root_id = self.visited[node_id as usize].unwrap();
-        let mut n_paths = n_start_paths;
-        #[cfg(debug_assertions)]
-        {
-            let curr_n_paths = self.paths.iter().map(|set| set.len()).sum::<usize>();
-            assert_eq!(n_paths, curr_n_paths);
-        }
-        let mut cultivator = starting_cultivator;
-        for nb_id in node.nbs_slice().iter() {
-            let nb = topo.node(*nb_id);
-            if used[nb.id as usize] {
+        let curr_root_id = self.visited_root(node_id).unwrap();
+        let mut n_merges = n_start_merges;
+        for &nb_id in node.nbs_slice() {
+            let nb = topo.node(nb_id);
+            if used[nb_id as usize] || nb.node_type == NodeType::Data {
                 continue;
             }
-            if nb.node_type == NodeType::Data {
+            let ready = is_t
+                && nb.node_type == NodeType::Magic
+                && topo.cultivation_times[nb_id as usize] == 0;
+            if !nb.is_routing() && !ready {
                 continue;
             }
-            if !topo.use_magic_routing && nb.node_type == NodeType::Magic {
-                if !is_cultivator_candidate(
-                    gate_type,
-                    cultivator,
-                    topo.cultivation_times[nb.id as usize],
-                ) {
+            let Some(nb_root_id) = self.visited_root(nb_id) else {
+                // First reached. A ready patch is a candidate cultivator. One that is not a
+                // routing patch (bus routing) can only end the tree, so it is not expanded.
+                self.set_visited(nb_id, curr_root_id, node_id);
+                if ready && self.claim_early && self.claimed.is_none() {
+                    // Claimed: a leaf, so nothing routes through it.
+                    self.claimed = Some((nb_id, node_id));
                     continue;
                 }
-            }
-            // Both routing and already visited: differing root groups mean a new path was found.
-            if nb.is_routing() && node.is_routing() && self.visited[*nb_id as usize].is_some() {
-                let nb_root_id = self.visited[*nb_id as usize].unwrap();
-                if curr_root_id == nb_root_id {
-                    continue; // Same group — no new path.
+                if ready && !self.claim_early {
+                    self.ready_seen.push((nb_id, node_id));
                 }
-                n_paths = self.merge_root_groups(
-                    curr_root_id,
-                    nb_root_id,
-                    n_paths,
-                    reqd_paths,
-                    node_id,
-                    *nb_id,
-                    topo,
-                    tree,
-                );
-                if n_paths == reqd_paths {
-                    if gate_type.is_t() && cultivator.is_none() {
-                        continue;
-                    }
-                    break;
+                if nb.is_routing() {
+                    self.queue.push_back(nb_id);
                 }
                 continue;
+            };
+            // Both routing and reached from different root sets: a new path.
+            if !nb.is_routing()
+                || !node.is_routing()
+                || nb_root_id == curr_root_id
+                || self.claimed.is_some_and(|(c, _)| c == nb_id)
+            {
+                continue;
             }
-            let nb_is_cultivator = nb.node_type == NodeType::Magic
-                && is_cultivator_candidate(
-                    gate_type,
-                    cultivator,
-                    topo.cultivation_times[nb.id as usize],
-                );
-            if let Some(new_cultivator) = self.expand_new_nb(
-                node_id,
-                *nb_id,
-                nb,
-                curr_root_id,
-                nb_is_cultivator,
-                cultivator,
-                topo,
-                tree,
-            ) {
-                cultivator = Some(new_cultivator);
-                if n_paths == reqd_paths {
-                    break;
-                }
+            let (curr_set, nb_set) = (self.find_root(curr_root_id), self.find_root(nb_root_id));
+            if curr_set == nb_set {
+                continue; // Already connected through other roots.
             }
-        }
-        (n_paths as usize, cultivator)
-    }
-
-    /// Merges the connectivity groups of `curr_root_id` and `nb_root_id`; every root in the
-    /// combined group ends up with the full merged list in `self.paths[root_id]` (excluding
-    /// itself).
-    fn merge_root_groups(
-        &mut self, curr_root_id: u16, nb_root_id: u16, n_start_paths: usize,
-        #[cfg_attr(not(debug_assertions), allow(unused_variables))] reqd_paths: usize,
-        node_id: u16, nb_id: u16,
-        #[cfg_attr(not(debug_assertions), allow(unused_variables))] topo: &TopoGraph,
-        tree: &mut TreeGraph,
-    ) -> usize {
-        let mut n_paths = n_start_paths;
-        let curr_root_paths = &self.paths[curr_root_id as usize];
-        if curr_root_paths.contains(&nb_root_id) {
-            return n_paths; // Already merged.
-        }
-        let nb_root_paths = self.paths[nb_root_id as usize].clone();
-        // Build the merged peer list: all roots from both groups plus each other.
-        let mut merged_set = curr_root_paths.clone();
-        merged_set.push(nb_root_id);
-        merged_set.extend(nb_root_paths.iter().cloned());
-        merged_set.push(curr_root_id);
-        for root_id in merged_set.iter() {
-            assert!(n_paths >= self.paths[*root_id as usize].len());
-            n_paths -= self.paths[*root_id as usize].len();
-            self.paths[*root_id as usize] = merged_set.clone();
-            // Each root's list must not contain itself.
-            let pos = self.paths[*root_id as usize].iter().position(|&id| id == *root_id).unwrap();
-            self.paths[*root_id as usize].swap_remove(pos);
-            debug_sched!("      {}", format!("removing self for {}", topo.label(*root_id)).green());
-            n_paths += self.paths[*root_id as usize].len();
-        }
-        #[cfg(debug_assertions)]
-        {
-            let curr_n_paths = self.paths.iter().map(|set| set.len()).sum::<usize>();
-            assert_eq!(n_paths, curr_n_paths);
-        }
-        #[cfg(debug_assertions)]
-        {
+            self.root_parent[curr_set as usize] = nb_set;
+            n_merges += 1;
             debug_sched!(
                 "      {}",
                 format!(
-                    "path from {} to {} (total paths {}/{})",
+                    "path from {} to {} ({}/{} merges)",
                     topo.label(curr_root_id),
                     topo.label(nb_root_id),
-                    n_paths,
-                    reqd_paths,
+                    n_merges,
+                    reqd_merges
                 )
                 .green()
             );
-            debug_sched!("      {}", "paths:".green());
-            for (root_id, path) in self.paths.iter().enumerate() {
-                if !path.is_empty() {
-                    let root_label = topo.label(root_id as u16);
-                    let path_labels: Vec<String> =
-                        path.iter().map(|&id| topo.label(id).to_string()).collect();
-                    debug_sched!("        {} -> {:?}", root_label, path_labels);
-                }
-            }
+            self.merge_edges.push((node_id, nb_id));
         }
-        tree.add_edge(node_id, nb_id);
-        n_paths
-    }
-
-    /// Adds an unvisited routing (or cultivator magic) nb to the BFS tree and queue.
-    /// Returns `Some(nb_id)` if `nb_id` is a newly discovered cultivator, `None` otherwise.
-    fn expand_new_nb(
-        &mut self, node_id: u16, nb_id: u16, nb: &crate::node::Node, curr_root_id: u16,
-        nb_is_cultivator: bool, cultivator: Option<u16>, topo: &TopoGraph, tree: &mut TreeGraph,
-    ) -> Option<u16> {
-        if !nb.is_routing() && !nb_is_cultivator {
-            return None;
-        }
-        if !tree.contains_node(nb.id) {
-            tree.add_node(nb, topo.label(nb_id));
-        }
-        if !tree.contains_edge(node_id, nb_id) {
-            tree.add_edge(node_id, nb_id);
-        }
-        self.queue.push_back(nb_id);
-        self.visited[nb_id as usize] = Some(curr_root_id);
-        if cultivator.is_none() && nb_is_cultivator {
-            debug_sched!("      {}", format!("found cultivator {}", topo.label(nb_id)).green());
-            return Some(nb_id);
-        }
-        None
+        n_merges
     }
 
     #[cfg(debug_assertions)]
@@ -377,11 +449,13 @@ mod tests {
     #[test]
     fn clear_resets_state() {
         let mut stree = SteinerTree::new(5);
+        stree.clear();
         stree.queue.push_back(1);
-        stree.visited[0] = Some(0);
+        stree.set_visited(0, 0, 0);
+        assert_eq!(stree.visited_root(0), Some(0));
         stree.clear();
         assert!(stree.queue.is_empty());
-        assert!(stree.visited.iter().all(|v| v.is_none()));
+        assert!((0..5).all(|id| stree.visited_root(id).is_none()));
     }
 
     #[test]
@@ -481,6 +555,79 @@ mod tests {
         let mut stree = SteinerTree::new(n_nodes);
         let result = stree.compute(&topo, &used, &roots, &terminals, GateType::T);
         assert!(result.is_none());
+    }
+
+    #[test]
+    fn t_gate_tree_joins_its_magic_patch_on_one_side() {
+        // The patch whose state a T gate consumes is a terminal of the merge: the tree may
+        // end at it but must not route through it, in either layout. A magic patch that
+        // touches two routing patches, such as one at an inner corner of the bus layout's
+        // magic ring, used to be expanded once reached. Tries pairs of qubits with each
+        // magic patch in turn the only ready one.
+        for magic_routing in [false, true] {
+            Node::set_magic_routing(magic_routing);
+            let mut topo = TopoGraph::new();
+            let n_qubits = 32u16;
+            topo.set_topo(
+                n_qubits as usize,
+                &"dummy".to_string(),
+                &"".to_string(),
+                &0,
+                magic_routing,
+                1,
+                false,
+            );
+            let n_nodes = topo.n_nodes;
+            let used = vec![false; n_nodes];
+            let magic_ids: Vec<u16> = topo
+                .iter_nodes()
+                .filter(|n| n.node_type == NodeType::Magic)
+                .map(|n| n.id)
+                .collect();
+            let mut stree = SteinerTree::new(n_nodes);
+            let mut n_trees = 0;
+            for &ready in magic_ids.iter().step_by(if magic_routing { 7 } else { 1 }) {
+                for &id in &magic_ids {
+                    topo.cultivation_times[id as usize] = if id == ready { 0 } else { 5 };
+                }
+                for q0 in (0..n_qubits).step_by(3) {
+                    for q1 in ((q0 + 1)..n_qubits).step_by(2) {
+                        let terminals =
+                            vec![topo.get_data_node_id(q0, 'X'), topo.get_data_node_id(q1, 'X')];
+                        let mut roots: Vec<u16> = Vec::new();
+                        for &did in &terminals {
+                            if let Some(nb) = topo
+                                .node(did)
+                                .nbs_slice()
+                                .iter()
+                                .copied()
+                                .find(|&nb| topo.node(nb).is_routing())
+                            {
+                                if !roots.contains(&nb) {
+                                    roots.push(nb);
+                                }
+                            }
+                        }
+                        let Some(tree) =
+                            stree.compute(&topo, &used, &roots, &terminals, GateType::T)
+                        else {
+                            continue;
+                        };
+                        assert_eq!(tree.root_node_id, Some(ready));
+                        assert_eq!(
+                            tree.nbs(ready).len(),
+                            1,
+                            "routed through magic patch {} (magic routing {})",
+                            ready,
+                            magic_routing
+                        );
+                        n_trees += 1;
+                    }
+                }
+            }
+            assert!(n_trees > 0);
+        }
+        Node::set_magic_routing(true);
     }
 
     #[test]
