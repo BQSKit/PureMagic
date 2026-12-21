@@ -7,15 +7,17 @@
 //! 1. A breadth-first search from every root at once, run to exhaustion, labels each
 //!    free patch with the root that reaches it first (its region), its distance and its
 //!    BFS parent.
-//! 2. An edge between two regions is a bridge of length dist(u) + 1 + dist(v). The
-//!    shortest is kept for each pair of regions.
-//! 3. Kruskal over the bridges gives a minimum spanning tree over the roots, and each
+//! 2. An edge between two regions is a bridge of length dist(u) + 1 + dist(v). Every
+//!    bridge is listed, with no table over pairs of regions.
+//! 3. Kruskal over the bridges, shortest first, gives a minimum spanning tree over the roots, and each
 //!    chosen bridge is expanded into its edge and the BFS chains behind its ends. Chains
 //!    of one region lie in its BFS tree, so the union is a tree.
 //! 4. For a T gate, the ready magic patch with the shortest chain that is not already in
 //!    the tree is joined to it by that chain, as a leaf.
 //!
-//! On a unit-weight grid of N patches with k roots this costs O(N + k^2 log k). For a
+//! On a unit-weight grid of N patches there are O(N) bridges, so this costs O(N log N)
+//! with the comparison sort used here, and O(N alpha(k)) with a bucket sort, since the
+//! lengths are integers below 2N. For a
 //! fixed set of roots the tree is within 2 - 2/k of a minimum Steiner tree; the choice
 //! of one magic patch from many, which must be a leaf, is outside that guarantee.
 
@@ -35,8 +37,9 @@ pub(crate) struct Mehlhorn {
     stamp: Vec<u32>,
     generation: u32,
     queue: VecDeque<u16>,
-    /// `bridges[a * k + b]` = (length, u, v), the shortest bridge between regions a < b.
-    bridges: Vec<(u32, u16, u16)>,
+    /// Every bridge found: (length, region a, region b, order found, u, v), a < b. Sorting
+    /// on this tuple puts the shortest, first-found bridge of each pair of regions first.
+    bridges: Vec<(u32, u16, u16, u32, u16, u16)>,
     /// Ready magic patches reached: (chain length, patch, patch it is joined to).
     ready: Vec<(u32, u16, u16)>,
     sets: Vec<usize>,
@@ -112,7 +115,6 @@ impl Mehlhorn {
         }
         let k = roots.len();
         self.bridges.clear();
-        self.bridges.resize(k * k, (u32::MAX, NONE, NONE));
         let is_ready = |id: u16| {
             topo.node(id).node_type == NodeType::Magic
                 && topo.cultivation_times[id as usize] == 0
@@ -159,37 +161,26 @@ impl Mehlhorn {
                 } else if rn != rv {
                     let len = dv + 1 + self.dist[nb as usize];
                     let (a, b, u, w) = if rv < rn { (rv, rn, v, nb) } else { (rn, rv, nb, v) };
-                    let slot = &mut self.bridges[a as usize * k + b as usize];
-                    if len < slot.0 {
-                        *slot = (len, u, w);
-                    }
+                    let order = self.bridges.len() as u32;
+                    self.bridges.push((len, a, b, order, u, w));
                 }
             }
         }
-        let mut edges: Vec<(u32, u16, u16)> = Vec::new();
-        for a in 0..k {
-            for b in (a + 1)..k {
-                let len = self.bridges[a * k + b].0;
-                if len != u32::MAX {
-                    edges.push((len, a as u16, b as u16));
-                }
-            }
-        }
-        edges.sort_unstable();
+        self.bridges.sort_unstable();
         self.sets.clear();
         self.sets.extend(0..k);
         let mut n_joined = 0;
-        for (_, a, b) in edges {
+        for i in 0..self.bridges.len() {
             if n_joined + 1 == k {
                 break;
             }
+            let (_, a, b, _, u, w) = self.bridges[i];
             let (sa, sb) = (self.find(a as usize), self.find(b as usize));
             if sa == sb {
                 continue;
             }
             self.sets[sa] = sb;
             n_joined += 1;
-            let (_, u, w) = self.bridges[a as usize * k + b as usize];
             self.add_chain(topo, &mut tree, u);
             self.add_chain(topo, &mut tree, w);
             if !tree.contains_edge(u, w) {
