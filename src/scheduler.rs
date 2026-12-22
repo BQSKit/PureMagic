@@ -369,9 +369,9 @@ pub(crate) struct Scheduler {
     /// The operators T gates and measurements scheduled this lcycle ran about, where the
     /// frame changed them. Populated in sched_remaining; consumed in process_t_gate_outcomes.
     t_conjugated_bases: HashMap<i32, Vec<Operator>>,
-    /// T gates and measurements whose precomputed_terminals/root_info currently reflect
-    /// conjugated operators, with those operators; `conjugate_rotation` restores them
-    /// once nothing is owed.
+    /// T gates and measurements not yet run whose precomputed_terminals/root_info
+    /// currently reflect conjugated operators, with those operators;
+    /// `conjugate_rotation` restores them once nothing is owed.
     conjugated_t_products: HashMap<i32, Vec<Operator>>,
     /// S product IDs fully discharged for free by `try_merge_s_correction`: a pending
     /// correction merged with this product's own S to a net power of 0 or 2 (identity or
@@ -970,6 +970,13 @@ impl Scheduler {
         let n_products = self.input.circuit.n_products();
         self.precomputed_terminals = vec![Vec::new(); n_products];
         self.precomputed_root_info = vec![Vec::new(); n_products];
+        // An emitted correction becomes a product of its own and appends to these and to
+        // the circuit's products. There is at most one per failed T gate, so room for one
+        // per T gate means none of them is ever reallocated, and copied, mid-run.
+        let n_t = self.count_t_products();
+        self.precomputed_terminals.reserve(n_t);
+        self.precomputed_root_info.reserve(n_t);
+        self.input.circuit.pps.reserve(n_t);
         for pp_id in 0..n_products {
             let pp = self.input.circuit.product(pp_id as i32).clone();
             let terminals = operators_to_node_ids(&self.input.topo, &pp.operators);
@@ -1663,6 +1670,12 @@ impl Scheduler {
         self.scheduled_ids_buf.clear();
         self.scheduled_ids_buf.extend(self.pp_paths.iter().map(|(id, _)| *id));
         self.pps_pending.retain(|id| !self.scheduled_ids_buf.contains(id));
+        // A product that has run is never conjugated again, so it leaves the map.
+        // Otherwise every product that ran conjugated stays for the rest of the run, and
+        // the map's growth rehashes them all, in ever longer cycles.
+        for id in &self.scheduled_ids_buf {
+            self.conjugated_t_products.remove(id);
+        }
         debug_sched!("After purge, pps_to_sched len {}", self.pps_pending.len());
         let t_newly_scheduled = self
             .pp_paths
