@@ -1,6 +1,5 @@
 use crate::node::NodeType;
 use crate::topograph::TopoGraph;
-use colored::Colorize;
 use rand_simple::Exponential;
 
 /// Owns the magic-state cultivation pool, timing state, and magic node tracking
@@ -16,10 +15,6 @@ pub(crate) struct CultivationManager {
     rng_exp: Exponential,
     /// Fixed cost added to every cultivation draw; see `set_lambda`.
     floor: f64,
-    cultivation_time_pool: Vec<i32>,
-    pool_index: usize,
-    /// T-gate products not yet scheduled; used to size pool refills.
-    pub(crate) t_products_remaining: usize,
     /// How many cultivations finished, by length in lcycles. A histogram holds all the
     /// end-of-run statistics need, at a constant cost per cultivation.
     cultivation_time_counts: Vec<u64>,
@@ -59,9 +54,6 @@ impl CultivationManager {
         CultivationManager {
             rng_exp: Exponential::new(rseed),
             floor: 0.0,
-            cultivation_time_pool: Vec::new(),
-            pool_index: 0,
-            t_products_remaining: 0,
             cultivation_time_counts: Vec::new(),
             magic_node_ids: Vec::new(),
             magic_node_positions: Vec::new(),
@@ -93,35 +85,12 @@ impl CultivationManager {
         self.rng_exp.try_set_params(total_mean - floor)
     }
 
-    pub(crate) fn fill_pool(&mut self, n: usize) {
-        self.cultivation_time_pool.clear();
-        self.cultivation_time_pool.reserve(n);
-        for _ in 0..n {
-            self.cultivation_time_pool.push((self.floor + self.rng_exp.sample()).round() as i32);
-        }
-        self.pool_index = 0;
-    }
-
-    /// The pool is pre-generated to amortise RNG cost; refilling mid-run is a
-    /// rare fallback that should only trigger if the initial pool was undersized.
+    /// A cultivation time, sampled when it is needed. Drawing on demand keeps the
+    /// same sequence as sampling ahead, and costs a single sample per draw rather
+    /// than a burst whenever a pre-drawn pool runs out.
     #[inline]
-    pub(crate) fn draw(&mut self, n_topo_nodes: usize) -> i32 {
-        if self.pool_index >= self.cultivation_time_pool.len() {
-            if self.pool_index > 0 {
-                eprintln!(
-                    "{}",
-                    format!(
-                        "Warning: refilling cultivation pool for {} remaining T products",
-                        self.t_products_remaining
-                    )
-                    .red()
-                );
-            }
-            self.fill_pool(10 * self.t_products_remaining + n_topo_nodes);
-        }
-        let t = self.cultivation_time_pool[self.pool_index];
-        self.pool_index += 1;
-        t
+    pub(crate) fn draw(&mut self) -> i32 {
+        (self.floor + self.rng_exp.sample()).round() as i32
     }
 
     pub(crate) fn init_magic_nodes(&mut self, topo: &mut TopoGraph) {
@@ -136,8 +105,15 @@ impl CultivationManager {
         self.done_len = vec![0; n_topo_nodes];
         for i in 0..self.magic_node_ids.len() {
             let id = self.magic_node_ids[i];
-            topo.cultivation_times[id as usize] = self.draw(n_topo_nodes);
+            topo.cultivation_times[id as usize] = self.draw();
             topo.busy_counts[id as usize] = 0;
+        }
+        // Times were once drawn from pre-sampled pools: these first draws from one of
+        // n_topo_nodes samples, whose unused rest was dropped when the main pool was
+        // filled. Skipping the same samples keeps every later draw, and so every
+        // schedule, as it was.
+        for _ in self.magic_node_ids.len()..n_topo_nodes {
+            self.rng_exp.sample();
         }
     }
 
@@ -247,7 +223,7 @@ impl CultivationManager {
                     }
                 }
                 // Node was used this lcycle: assign a fresh cultivation time.
-                topo.cultivation_times[id as usize] = self.draw(n_topo_nodes);
+                topo.cultivation_times[id as usize] = self.draw();
                 topo.busy_counts[id as usize] = 0;
             } else if topo.is_cultivating(id) {
                 topo.busy_counts[id as usize] += 1;
@@ -283,7 +259,6 @@ mod tests {
     #[test]
     fn new_creates_empty_manager() {
         let mgr = CultivationManager::new(42);
-        assert_eq!(mgr.t_products_remaining, 0);
         assert_eq!(mgr.n_cultivations(), 0);
         assert!(mgr.magic_node_ids.is_empty());
         assert!(mgr.magic_node_positions.is_empty());
@@ -327,8 +302,7 @@ mod tests {
         let mean = |floor: f64| {
             let mut mgr = CultivationManager::new(11);
             mgr.set_lambda(0.04, floor).unwrap();
-            mgr.fill_pool(20_000);
-            let pool = &mgr.cultivation_time_pool;
+            let pool: Vec<i32> = (0..20_000).map(|_| mgr.draw()).collect();
             assert!(
                 pool.iter().all(|&t| t as f64 >= floor.floor()),
                 "a draw fell below the floor {floor}"
@@ -348,74 +322,22 @@ mod tests {
         let pool = |floor: f64| {
             let mut mgr = CultivationManager::new(29);
             mgr.set_lambda(0.0387396, floor).unwrap();
-            mgr.fill_pool(500);
-            mgr.cultivation_time_pool.clone()
+            (0..500).map(|_| mgr.draw()).collect::<Vec<i32>>()
         };
         assert_eq!(pool(0.0), pool(0.0));
         assert_ne!(pool(0.0), pool(5.0));
     }
 
     #[test]
-    fn fill_pool_produces_correct_count() {
-        let mut mgr = CultivationManager::new(7);
-        mgr.set_lambda(1.0, 0.0).unwrap();
-        mgr.fill_pool(10);
-        assert_eq!(mgr.cultivation_time_pool.len(), 10);
-    }
-
-    #[test]
-    fn fill_pool_resets_pool_index() {
-        let mut mgr = CultivationManager::new(7);
-        mgr.set_lambda(1.0, 0.0).unwrap();
-        mgr.fill_pool(5);
-        mgr.t_products_remaining = 10;
-        let _ = mgr.draw(20);
-        let _ = mgr.draw(20);
-        mgr.fill_pool(5);
-        assert_eq!(mgr.pool_index, 0);
-    }
-
-    #[test]
-    fn fill_pool_zero_produces_empty_pool() {
-        let mut mgr = CultivationManager::new(7);
-        mgr.set_lambda(1.0, 0.0).unwrap();
-        mgr.fill_pool(0);
-        assert!(mgr.cultivation_time_pool.is_empty());
-    }
-
-    #[test]
-    fn draw_returns_value_from_pool() {
-        let mut mgr = CultivationManager::new(99);
-        mgr.set_lambda(1.0, 0.0).unwrap();
-        mgr.fill_pool(5);
-        let first = mgr.cultivation_time_pool[0];
-        let drawn = mgr.draw(10);
-        assert_eq!(drawn, first);
-        assert_eq!(mgr.pool_index, 1);
-    }
-
-    #[test]
-    fn draw_increments_pool_index() {
-        let mut mgr = CultivationManager::new(3);
-        mgr.set_lambda(1.0, 0.0).unwrap();
-        mgr.fill_pool(3);
-        assert_eq!(mgr.pool_index, 0);
-        let _ = mgr.draw(10);
-        assert_eq!(mgr.pool_index, 1);
-        let _ = mgr.draw(10);
-        assert_eq!(mgr.pool_index, 2);
-    }
-
-    #[test]
-    fn draw_refills_when_pool_exhausted() {
-        let mut mgr = CultivationManager::new(5);
-        mgr.set_lambda(1.0, 0.0).unwrap();
-        mgr.t_products_remaining = 2;
-        mgr.fill_pool(2);
-        let _ = mgr.draw(10);
-        let _ = mgr.draw(10);
-        let _ = mgr.draw(10);
-        assert_eq!(mgr.pool_index, 1);
+    fn draws_follow_one_seeded_stream() {
+        let draws = |seed| {
+            let mut mgr = CultivationManager::new(seed);
+            mgr.set_lambda(0.05, 1.5).unwrap();
+            (0..50).map(|_| mgr.draw()).collect::<Vec<i32>>()
+        };
+        assert_eq!(draws(7), draws(7));
+        assert_ne!(draws(7), draws(8));
+        assert!(draws(7).iter().all(|&t| t >= 1));
     }
 
     #[test]
@@ -423,8 +345,6 @@ mod tests {
         Node::set_magic_routing(true);
         let mut mgr = CultivationManager::new(11);
         mgr.set_lambda(1.0, 0.0).unwrap();
-        mgr.t_products_remaining = 10;
-        mgr.fill_pool(100);
 
         let mut topo = TopoGraph::new();
         topo.set_topo(2, &"dummy".to_string(), &"".to_string(), &0, true, 1, false);
@@ -442,8 +362,6 @@ mod tests {
         Node::set_magic_routing(true);
         let mut mgr = CultivationManager::new(13);
         mgr.set_lambda(1.0, 0.0).unwrap();
-        mgr.t_products_remaining = 10;
-        mgr.fill_pool(100);
 
         let mut topo = TopoGraph::new();
         topo.set_topo(2, &"dummy".to_string(), &"".to_string(), &0, true, 1, false);
@@ -460,8 +378,6 @@ mod tests {
         Node::set_magic_routing(true);
         let mut mgr = CultivationManager::new(17);
         mgr.set_lambda(1.0, 0.0).unwrap();
-        mgr.t_products_remaining = 20;
-        mgr.fill_pool(200);
 
         let mut topo = TopoGraph::new();
         topo.set_topo(2, &"dummy".to_string(), &"".to_string(), &0, true, 1, false);
@@ -482,8 +398,6 @@ mod tests {
         Node::set_magic_routing(true);
         let mut mgr = CultivationManager::new(19);
         mgr.set_lambda(1.0, 0.0).unwrap();
-        mgr.t_products_remaining = 20;
-        mgr.fill_pool(200);
 
         let mut topo = TopoGraph::new();
         topo.set_topo(2, &"dummy".to_string(), &"".to_string(), &0, true, 1, false);
@@ -510,8 +424,6 @@ mod tests {
         Node::set_magic_routing(true);
         let mut mgr = CultivationManager::new(23);
         mgr.set_lambda(1.0, 0.0).unwrap();
-        mgr.t_products_remaining = 20;
-        mgr.fill_pool(200);
 
         let mut topo = TopoGraph::new();
         topo.set_topo(2, &"dummy".to_string(), &"".to_string(), &0, true, 1, false);
@@ -538,8 +450,6 @@ mod tests {
         Node::set_magic_routing(true);
         let mut mgr = CultivationManager::new(29);
         mgr.set_lambda(1.0, 0.0).unwrap();
-        mgr.t_products_remaining = 20;
-        mgr.fill_pool(200);
         let mut topo = TopoGraph::new();
         topo.set_topo(2, &"dummy".to_string(), &"".to_string(), &0, true, 1, false);
         mgr.init_magic_nodes(&mut topo);
@@ -593,8 +503,6 @@ mod tests {
         Node::set_magic_routing(true);
         let mut mgr = CultivationManager::new(29);
         mgr.set_lambda(1.0, 0.0).unwrap();
-        mgr.t_products_remaining = 20;
-        mgr.fill_pool(200);
         let mut topo = TopoGraph::new();
         topo.set_topo(2, &"dummy".to_string(), &"".to_string(), &0, true, 1, false);
         mgr.init_magic_nodes(&mut topo);
@@ -623,8 +531,6 @@ mod tests {
         Node::set_magic_routing(true);
         let mut mgr = CultivationManager::new(29);
         mgr.set_lambda(1.0, 0.0).unwrap();
-        mgr.t_products_remaining = 20;
-        mgr.fill_pool(200);
 
         let mut topo = TopoGraph::new();
         topo.set_topo(2, &"dummy".to_string(), &"".to_string(), &0, true, 1, false);
@@ -652,8 +558,6 @@ mod tests {
         Node::set_magic_routing(true);
         let mut mgr = CultivationManager::new(31);
         mgr.set_lambda(1.0, 0.0).unwrap();
-        mgr.t_products_remaining = 20;
-        mgr.fill_pool(200);
 
         let mut topo = TopoGraph::new();
         topo.set_topo(4, &"dummy".to_string(), &"".to_string(), &0, true, 1, false);

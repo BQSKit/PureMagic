@@ -478,10 +478,6 @@ impl Scheduler {
             .set_lambda(self.magic_state_lambda, self.cultivation_floor)
             .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
         self.init_magic_nodes();
-        let n_t_products = self.count_t_products();
-        self.cultivation.t_products_remaining = n_t_products;
-        // Pre-generate a large pool: ~120 samples per T gate plus one per topology node.
-        self.cultivation.fill_pool(120 * n_t_products.max(1) + self.input.topo.n_nodes);
         self.precompute_terminals_and_roots();
         self.precompute_multi_term_clifford_trees();
         self.pps_pending = self.input.circuit.initial_products().map(|pp| pp.id).collect();
@@ -1677,13 +1673,6 @@ impl Scheduler {
             self.conjugated_t_products.remove(id);
         }
         debug_sched!("After purge, pps_to_sched len {}", self.pps_pending.len());
-        let t_newly_scheduled = self
-            .pp_paths
-            .iter()
-            .filter(|(id, _)| self.input.circuit.product(*id).gate_type.is_t())
-            .count();
-        self.cultivation.t_products_remaining =
-            self.cultivation.t_products_remaining.saturating_sub(t_newly_scheduled);
         self.process_t_gate_outcomes();
         self.unlock_children();
         self.advance_clifford_state();
