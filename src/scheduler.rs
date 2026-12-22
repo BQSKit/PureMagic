@@ -516,6 +516,10 @@ impl Scheduler {
                 )
                 .cyan()
             );
+            // Sample the hardware's cultivation times for this cycle before it is
+            // timed: they are simulation, not scheduling.
+            let n_magic = self.cultivation.magic_node_ids.len();
+            self.cultivation.top_up(n_magic);
             if self.schedule_lcycle(plotting) {
                 self.complete_lcycle()?;
                 let n_scheduled = self.scheduled_products.len();

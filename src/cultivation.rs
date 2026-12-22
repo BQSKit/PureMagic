@@ -15,6 +15,13 @@ pub(crate) struct CultivationManager {
     rng_exp: Exponential,
     /// Fixed cost added to every cultivation draw; see `set_lambda`.
     floor: f64,
+    /// Cultivation times sampled ahead, the next at `pool_next`. Sampling is the
+    /// simulator standing in for the hardware, not work the scheduler does, so the
+    /// scheduler tops the pool up between logical cycles (`top_up`) and a cycle's
+    /// draws only read it. The pool holds the stream's next samples in order, so
+    /// drawing from it gives the same times as sampling on demand.
+    pool: Vec<i32>,
+    pool_next: usize,
     /// How many cultivations finished, by length in lcycles. A histogram holds all the
     /// end-of-run statistics need, at a constant cost per cultivation.
     cultivation_time_counts: Vec<u64>,
@@ -54,6 +61,8 @@ impl CultivationManager {
         CultivationManager {
             rng_exp: Exponential::new(rseed),
             floor: 0.0,
+            pool: Vec::new(),
+            pool_next: 0,
             cultivation_time_counts: Vec::new(),
             magic_node_ids: Vec::new(),
             magic_node_positions: Vec::new(),
@@ -85,12 +94,39 @@ impl CultivationManager {
         self.rng_exp.try_set_params(total_mean - floor)
     }
 
-    /// A cultivation time, sampled when it is needed. Drawing on demand keeps the
-    /// same sequence as sampling ahead, and costs a single sample per draw rather
-    /// than a burst whenever a pre-drawn pool runs out.
+    #[inline]
+    fn sample(&mut self) -> i32 {
+        (self.floor + self.rng_exp.sample()).round() as i32
+    }
+
+    /// The next cultivation time of the stream: from the pool, or sampled if the
+    /// pool is empty.
     #[inline]
     pub(crate) fn draw(&mut self) -> i32 {
-        (self.floor + self.rng_exp.sample()).round() as i32
+        if self.pool_next < self.pool.len() {
+            self.pool_next += 1;
+            self.pool[self.pool_next - 1]
+        } else {
+            self.sample()
+        }
+    }
+
+    /// Makes sure at least `n` times are sampled ahead, appending a batch of the
+    /// stream's next samples when fewer remain. A cycle draws at most one time per
+    /// magic patch, so topping up to their number before each cycle means no cycle
+    /// samples at all.
+    pub(crate) fn top_up(&mut self, n: usize) {
+        if self.pool.len() - self.pool_next >= n {
+            return;
+        }
+        self.pool.drain(..self.pool_next);
+        self.pool_next = 0;
+        let add = n.max(1 << 16);
+        self.pool.reserve(add);
+        for _ in 0..add {
+            let t = self.sample();
+            self.pool.push(t);
+        }
     }
 
     pub(crate) fn init_magic_nodes(&mut self, topo: &mut TopoGraph) {
