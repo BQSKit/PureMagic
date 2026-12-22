@@ -109,6 +109,25 @@ class Series:
 # ---------------------------------------------------------------------------
 # Parser
 # ---------------------------------------------------------------------------
+def order_circuits(circuits, order_file=None):
+    """`circuits` in the order `order_file` lists them, one circuit file stem per
+    line (`#` starts a comment), with any it does not list after them; sorted
+    alphabetically when there is no file. Names may carry a weight prefix
+    ("m1.") or a suffix after the stem (".trans1")."""
+    circuits = list(circuits)
+    if not order_file:
+        return sorted(circuits)
+    with open(order_file) as f:
+        order = [l.strip() for l in f if l.strip() and not l.startswith("#")]
+    rank = {c: i for i, c in enumerate(order)}
+
+    def key(c):
+        stem = re.sub(r"^m\d+\.", "", str(c)).split(".")[0]
+        return (rank.get(stem, len(order)), str(c))
+
+    return sorted(circuits, key=key)
+
+
 def parse_output_file(filepath):
     """
     Parse a PureMagic output file and return a DataFrame, one row per run.
@@ -939,9 +958,12 @@ def main():
 
     try:
         with open(args.circuits_file) as _cf:
-            _allowed_circuits = {
+            _circuit_list = [
                 line.strip() for line in _cf if line.strip() and not line.startswith("#")
-            }
+            ]
+        _allowed_circuits = set(_circuit_list)
+        # Circuits are shown in the order the file lists them.
+        _circuit_rank = {c: i for i, c in enumerate(_circuit_list)}
     except OSError as e:
         print(f"Error: cannot read circuits file '{args.circuits_file}': {e}", file=sys.stderr)
         sys.exit(1)
@@ -954,6 +976,7 @@ def main():
     if args.flasq_file is not None:
         _flasq_entries = parse_flasq_file(args.flasq_file)
         _flasq_entries = [e for e in _flasq_entries if _flasq_canonical(e[0]) in _allowed_circuits]
+        _flasq_entries.sort(key=lambda e: _circuit_rank[_flasq_canonical(e[0])])
         if args.select:
             _flasq_entries = [e for e in _flasq_entries if args.select in _flasq_canonical(e[0])]
         flasq_cons_map = {_flasq_canonical(e[0]): e[1] for e in _flasq_entries}
@@ -1052,7 +1075,8 @@ def main():
         if df.empty:
             print(f"Warning: no matching records in {path}", file=sys.stderr)
             return None
-        return df
+        rank = df["circuit"].map(lambda c: _circuit_rank[_canonical_circuit_name(c)])
+        return df.iloc[rank.argsort(kind="stable")]
 
     def load_series(y_keys_for_axis, label_suffix=None):
         """
@@ -1254,8 +1278,10 @@ def main():
             else:
                 if s.yerr:
                     # Range of the repeated runs, from the fastest to the slowest.
-                    lo = [y - l if pd.notna(l) else 0.0 for y, (l, _) in zip(s.ys, s.yerr)]
-                    hi = [h - y if pd.notna(h) else 0.0 for y, (_, h) in zip(s.ys, s.yerr)]
+                    # The marker is the log's average, rounded to fewer places than
+                    # the range, so it can sit a hair outside it: clamp at zero.
+                    lo = [max(0.0, y - l) if pd.notna(l) else 0.0 for y, (l, _) in zip(s.ys, s.yerr)]
+                    hi = [max(0.0, h - y) if pd.notna(h) else 0.0 for y, (_, h) in zip(s.ys, s.yerr)]
                     ax.errorbar(
                         s.xs,
                         s.ys,
@@ -1939,6 +1965,7 @@ def main():
             return name
 
         wisq_entries = [e for e in wisq_entries if _wisq_canonical(e[0]) in _allowed_circuits]
+        wisq_entries.sort(key=lambda e: _circuit_rank[_wisq_canonical(e[0])])
         if args.select:
             wisq_entries = [e for e in wisq_entries if args.select in _wisq_canonical(e[0])]
 

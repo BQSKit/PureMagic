@@ -31,7 +31,7 @@ import matplotlib.pyplot as plt
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from paper_style import figsize_wide, use_paper_style  # noqa: E402
-from plot_puremagic import _COLOURS, prettify_circuit_name  # noqa: E402
+from plot_puremagic import _COLOURS, order_circuits, prettify_circuit_name  # noqa: E402
 
 use_paper_style()
 
@@ -70,6 +70,9 @@ def main():
     ap.add_argument("--bus", required=True, help="puremagic log for the bus layout")
     ap.add_argument("--pm", required=True, help="puremagic log for the PureMagic layout")
     ap.add_argument("-o", "--output", required=True)
+    ap.add_argument("--order", default=None, metavar="FILE",
+                    help="list the circuits in the order of FILE, one circuit file stem "
+                    "per line (default: alphabetical)")
     ap.add_argument("--figsize",
                     default="{:.3f},{:.3f}".format(*figsize_wide()))
     ap.add_argument(
@@ -102,7 +105,7 @@ def main():
             ax1 = fig.add_axes([0, 0, 0.001, 0.001]); ax1.set_visible(False)
 
     print(f"{'circuit':<26} {'floor':>5} {'bus vol':>12} {'pm vol':>12} {'impr %':>8} {'obs avg':>8}")
-    for i, c in enumerate(sorted(circuits)):
+    for i, c in enumerate(order_circuits(circuits, args.order)):
         floors = sorted(set(bus[c]) & set(pm[c]))
         impr, obs = [], []
         for fl in floors:

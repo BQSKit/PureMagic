@@ -26,7 +26,7 @@ import matplotlib.pyplot as plt
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from paper_style import figsize_wide, use_paper_style  # noqa: E402
-from plot_puremagic import _COLOURS, prettify_circuit_name  # noqa: E402
+from plot_puremagic import _COLOURS, order_circuits, prettify_circuit_name  # noqa: E402
 
 use_paper_style()
 
@@ -67,6 +67,9 @@ def main():
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("-f", "--file", required=True, help="puremagic log of an --ancilla-rows sweep")
     ap.add_argument("-o", "--output", required=True)
+    ap.add_argument("--order", default=None, metavar="FILE",
+                    help="list the circuits in the order of FILE, one circuit file stem "
+                    "per line (default: alphabetical)")
     ap.add_argument("--figsize",
                     default="{:.3f},{:.3f}".format(*figsize_wide()))
     ap.add_argument("--normalize", action="store_true",
@@ -82,7 +85,7 @@ def main():
         sys.exit(f"no runs parsed from {args.file}")
 
     lambdas = sorted({r["lam"] for r in rows}, reverse=True)
-    circuits = sorted({r["circuit"] for r in rows})
+    circuits = order_circuits({r["circuit"] for r in rows}, args.order)
     styles = ["o-", "s--", "^:", "d-."]
 
     n_total = len(lambdas)

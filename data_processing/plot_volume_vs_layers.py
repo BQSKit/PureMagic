@@ -18,7 +18,7 @@ from paper_style import PALETTE, figsize, use_paper_style  # noqa: E402
 use_paper_style()
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from plot_puremagic import parse_output_file, prettify_circuit_name  # noqa: E402
+from plot_puremagic import order_circuits, parse_output_file, prettify_circuit_name  # noqa: E402
 
 # 11 visually-distinct (colour, marker) pairs -- assigned in a fixed order per
 # circuit, never cycled, so no two circuits ever share the same combination.
@@ -55,6 +55,9 @@ def main():
     ap.add_argument("-d", "--directory", default="results/circuits")
     ap.add_argument("-w", "--max-weight", type=int, default=10)
     ap.add_argument("-o", "--output", default="volume_v_layers.png")
+    ap.add_argument("--order", default=None, metavar="FILE",
+                    help="list the circuits in the order of FILE, one circuit file stem "
+                    "per line (default: alphabetical)")
     args = ap.parse_args()
 
     df = load_sweep(args.directory, args.max_weight)
@@ -66,7 +69,8 @@ def main():
 
     fig, ax = plt.subplots(figsize=figsize())
 
-    circuits = sorted(df["circuit_pretty"].unique())
+    pretty = dict(zip(df["circuit"], df["circuit_pretty"]))
+    circuits = list(dict.fromkeys(pretty[c] for c in order_circuits(pretty, args.order)))
     for i, name in enumerate(circuits):
         colour, marker = _STYLES[i % len(_STYLES)]
         sub = df[df["circuit_pretty"] == name].sort_values("weight")
