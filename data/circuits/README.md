@@ -14,10 +14,10 @@ dependency chain.
 | Circuit | Qubits | Gates | Pattern | Distinct rotation angles |
 |---|---|---|---|---|
 | `qft_n160.qasm` | 160 | ~63,900 | Quantum Fourier Transform | 95 dyadic `u1(pi/2^k)` angles reused ~64,000 times |
-| `fermi_hubbard_1d_128q.qasm` | 128 | ~542,900 | 1D Fermi-Hubbard model, Trotterized | 11 distinct `rz` angles reused ~371,700 times |
+| `fermi_hubbard_1d_128q.qasm` | 128 | ~542,900 | 1D Fermi-Hubbard model (hopping only), Trotterized | 11 distinct `rz` angles reused ~371,700 times |
 | `square_heisenberg_N225.qasm` | 225 | ~17,900 | 2D Heisenberg model, Trotterized | 92% of `rz` gates are the identical `rz(1.0)` |
 | `qaoa_barabasi_albert_N149_3reps.qasm` | 149 | ~3,400 | QAOA MaxCut, 3 layers | only 3 distinct `rz` angles, one per layer |
-| `ising_n98.qasm` | 98 | ~1,200 | Disordered Ising model, Trotterized | 195 distinct angles (per-edge random couplings) |
+| `ising_n98.qasm` | 98 | ~1,200 | Disordered Ising chain, one Trotter step | 195 distinct angles (per-edge random couplings) |
 | `grover_n100_i10.qasm` | 100 | ~478,500 | Grover search, 10 iterations | ~90% of gates already Clifford+T native; the rest cluster into near-duplicate floats |
 | `qv_N064_12345.qasm` | 64 | ~88,100 | Quantum Volume random circuit, seed 12345 | 13,150 distinct angles -- essentially none repeat |
 | `cdkm_ripple_carry_adder_indep_opt0_200.qasm` | 200 | ~600 | Ripple-carry adder (reversible arithmetic) | none -- pure Clifford (`cx`/`ccx`), no rotations at all |
@@ -63,12 +63,13 @@ from `data/qasmbench/qft_n160.qasm`, part of [QASMBench](https://github.com/pnnl
 ## `fermi_hubbard_1d_128q.qasm` -- 1D Fermi-Hubbard model simulation
 
 Trotterized time evolution of the Fermi-Hubbard model on a real 1D lattice of 128 qubits: `h`-flanked
-`Rz` rotations implementing the hopping and interaction terms of the Jordan-Wigner-mapped fermionic
-Hamiltonian. Extreme angle reuse -- only **11 distinct `Rz` angles across all ~371,700 `Rz` gates**
-in the circuit, since every hopping/interaction term of the same type at the same Trotter step
+`Rz` rotations implementing the hopping terms of the fermionic Hamiltonian. The suite sets the
+on-site interaction to zero (U=0, t=1), so there are no interaction terms. Extreme angle reuse -- only **11 distinct `Rz` angles across all ~371,700 `Rz` gates**
+in the circuit, since every hopping term of the same type at the same Trotter step
 shares an identical coupling angle. Even more favorable to phase-merge than `square_heisenberg`, and
 with no dead (`rz(0.0)`) gates at all, unlike the ad hoc 18-qubit Hubbard circuit this one replaced.
-Taken from [MQT Bench](https://www.cda.cit.tum.de/mqtbench/).
+Taken from `qasm/hamiltonians/fermi_hubbard_1d_128q.qasm` in
+[FTCircuitBench](https://github.com/pnnl/FTCircuitBench).
 
 ## `square_heisenberg_N225.qasm` -- 2D Heisenberg model simulation
 
@@ -93,11 +94,12 @@ rotation in a layer is an exact duplicate. Taken from
 
 ## `ising_n98.qasm` -- Disordered Ising model simulation
 
-Trotterized transverse-field Ising model on 98 qubits: an initial layer of `h` on every qubit,
-followed by two-qubit `ZZ` interaction terms with disordered (effectively random) couplings -- 195
-distinct angles across the circuit. Angles look unstructured at a glance, but enough of them repeat
-(shared coupling values recurring across the lattice) that disabling phase-merge still measurably
-regresses T-count. Taken from `data/qasmbench/ising_n98.qasm`, part of
+One Trotter step of an Ising chain of 98 spins: an initial layer of `h` on every qubit, then a
+two-qubit `ZZ` term on each of the 97 bonds with disordered (effectively random) couplings, then
+transverse-field rotations whose angle is zero (`rz(0)`). Each bond's coupling angle appears
+with both signs in its `ZZ` term, so the circuit has 195 distinct angles (97 couplings, their
+negatives and zero), and that within-term repetition is enough that disabling phase-merge still
+measurably regresses T-count. Taken from `data/qasmbench/ising_n98.qasm`, part of
 [QASMBench](https://github.com/pnnl/QASMBench).
 
 ## `grover_n100_i10.qasm` -- Grover search
@@ -106,8 +108,8 @@ Grover's algorithm on a 100-qubit search register, 10 oracle+diffusion iteration
 repo's own [`data/circuit-generators/gen_grover.py`](../circuit-generators/gen_grover.py) (`--qubits 100 --iterations 10`; iteration count
 is chosen independently of qubit count rather than derived from the textbook ~pi/4*sqrt(2^n)
 formula, since only the oracle/diffusion *shape* matters for stress-testing, not a realistic
-amplification count). The oracle's multi-controlled Z is transpiled down into a long Toffoli-style
-chain; unlike every other circuit here, roughly 90% of the resulting ~478,500 gates (`cx`/`t`/`tdg`/
+amplification count). Qiskit decomposes the 99-control X of the oracle and of the diffusion
+without ancillas into CX, T and single-qubit rotations (no Toffolis remain); unlike every other circuit here, roughly 90% of the resulting ~478,500 gates (`cx`/`t`/`tdg`/
 `x`/`h`) already sit natively in the Clifford+T target set, needing no resynthesis at all. The
 remaining ~46,000 `u3` rotations are also unusual: many come in near-duplicate pairs that agree to
 6+ significant digits before diverging (independent floating-point evaluations of what's
