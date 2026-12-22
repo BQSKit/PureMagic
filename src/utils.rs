@@ -418,3 +418,35 @@ mod tests {
         // Both drop here — should not panic.
     }
 }
+
+/// Membership in a list of node ids: a linear scan for a short list, and a binary
+/// search over a sorted copy for a long one, where a scan per query would make
+/// the caller's loop quadratic in the list's length.
+pub(crate) struct IdSet<'a> {
+    ids: &'a [u16],
+    sorted: Vec<u16>,
+}
+
+impl<'a> IdSet<'a> {
+    const LINEAR_MAX: usize = 16;
+
+    pub(crate) fn new(ids: &'a [u16]) -> Self {
+        let sorted = if ids.len() > Self::LINEAR_MAX {
+            let mut v = ids.to_vec();
+            v.sort_unstable();
+            v
+        } else {
+            Vec::new()
+        };
+        IdSet { ids, sorted }
+    }
+
+    #[inline]
+    pub(crate) fn contains(&self, id: u16) -> bool {
+        if self.ids.len() > Self::LINEAR_MAX {
+            self.sorted.binary_search(&id).is_ok()
+        } else {
+            self.ids.contains(&id)
+        }
+    }
+}

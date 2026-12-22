@@ -195,13 +195,19 @@ impl SteinerTree {
         let n_merges_reqd = root_ids.len() - 1;
         debug_sched!("    Require {} merges", n_merges_reqd);
 
-        let (mut tree, root_cultivator) = self.init_bfs(root_ids, terminal_nodes, topo);
+        let root_cultivator = self.init_bfs(root_ids, topo);
+        // The tree starts once the roots are connected, so a search that fails first
+        // builds none.
+        let mut tree = TreeGraph::new(0);
         // The patch whose state a T gate consumes is a terminal of the merge, joined on one
         // side only. A ready root can be it only when nothing else attaches to it: with
         // other roots, or more than one terminal, it would be joined on two sides. It is
         // then routed through like any other patch, and its state is lost.
         let root_cultivator = root_cultivator.filter(|&c| {
-            root_ids.len() == 1 && terminal_nodes.len() == 1 && tree.nbs(c).len() <= 1
+            root_ids.len() == 1
+                && terminal_nodes.len() == 1
+                && topo.node(c).nbs_slice().iter().filter(|n| terminal_nodes.contains(n)).count()
+                    <= 1
         });
         let is_t = gate_type.is_t();
         let mut n_merges: usize = 0;
@@ -210,6 +216,7 @@ impl SteinerTree {
         loop {
             if n_merges == n_merges_reqd {
                 if !built {
+                    tree = Self::root_tree(root_ids, terminal_nodes, topo);
                     self.build_tree(topo, &mut tree);
                     built = true;
                 }
@@ -291,14 +298,9 @@ impl SteinerTree {
         }
     }
 
-    /// Seeds the BFS queue with all root nodes, adds them to the tree, and
-    /// immediately connects any directly adjacent terminal data nodes.
-    /// Returns `(tree, cultivator)` where `cultivator` is the first ready magic
-    /// root found (or `None`). Duplicate edges from adjacent roots are removed.
-    fn init_bfs(
-        &mut self, root_ids: &[u16], terminal_nodes: &[u16], topo: &TopoGraph,
-    ) -> (TreeGraph, Option<u16>) {
-        let tree = Self::root_tree(root_ids, terminal_nodes, topo);
+    /// Seeds the BFS queue with all root nodes. Returns the first ready magic root
+    /// found, if any.
+    fn init_bfs(&mut self, root_ids: &[u16], topo: &TopoGraph) -> Option<u16> {
         let mut cultivator: Option<u16> = None;
         for root_id in root_ids {
             self.set_visited(*root_id, *root_id, *root_id);
@@ -317,7 +319,7 @@ impl SteinerTree {
                 );
             }
         }
-        (tree, cultivator)
+        cultivator
     }
 
     /// The roots, each joined to the terminals beside it, with duplicate edges from
@@ -326,6 +328,7 @@ impl SteinerTree {
         root_ids: &[u16], terminal_nodes: &[u16], topo: &TopoGraph,
     ) -> TreeGraph {
         let mut tree = TreeGraph::new(topo.n_nodes);
+        let is_terminal = crate::utils::IdSet::new(terminal_nodes);
         for root_id in root_ids {
             let root = topo.node(*root_id);
             if !tree.contains_node(root.id) {
@@ -333,7 +336,7 @@ impl SteinerTree {
             }
             for nb_id in topo.node(*root_id).nbs_slice().iter() {
                 let nb = topo.node(*nb_id);
-                if terminal_nodes.contains(nb_id) {
+                if is_terminal.contains(*nb_id) {
                     if !tree.contains_node(nb.id) {
                         tree.add_node(nb, topo.label(*nb_id));
                     }

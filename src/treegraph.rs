@@ -1,11 +1,41 @@
 use crate::debug_sched;
-use crate::node::{Node, NodeType};
+use crate::node::{MAX_NBS, Node, NodeType};
 #[allow(unused_imports)]
 use colored::Colorize;
 
+/// A tree node's neighbours, inline: a node has no more than its patch, so a tree
+/// allocates nothing per node. Pushes append and removals swap in the last
+/// neighbour, as `Vec::push` and `Vec::swap_remove` do, so the order is the same.
+#[derive(Debug, Clone, Copy)]
+struct Nbs {
+    ids: [u16; MAX_NBS],
+    len: u8,
+}
+
+impl Nbs {
+    const EMPTY: Nbs = Nbs { ids: [0; MAX_NBS], len: 0 };
+
+    fn push(&mut self, id: u16) {
+        self.ids[self.len as usize] = id;
+        self.len += 1;
+    }
+
+    fn swap_remove(&mut self, pos: usize) {
+        self.len -= 1;
+        self.ids[pos] = self.ids[self.len as usize];
+    }
+}
+
+impl std::ops::Deref for Nbs {
+    type Target = [u16];
+    fn deref(&self) -> &[u16] {
+        &self.ids[..self.len as usize]
+    }
+}
+
 #[derive(Debug, Clone)]
 struct TreeNode {
-    pub nbs: Vec<u16>,
+    pub nbs: Nbs,
     pub is_routing: bool,
     pub is_data: bool,
     pub pos: (f32, f32),
@@ -18,7 +48,7 @@ impl TreeNode {
         node: &Node, #[cfg_attr(not(debug_assertions), allow(unused))] label: &str,
     ) -> Self {
         TreeNode {
-            nbs: Vec::new(),
+            nbs: Nbs::EMPTY,
             is_routing: node.is_routing(),
             is_data: node.node_type == NodeType::Data,
             pos: node.pos,
@@ -58,7 +88,7 @@ impl TreeGraph {
     }
 
     pub(crate) fn nbs(&self, node_id: u16) -> &[u16] {
-        self.nodes[node_id as usize].as_ref().unwrap().nbs.as_slice()
+        &self.nodes[node_id as usize].as_ref().unwrap().nbs
     }
 
     pub(crate) fn contains_node(&self, id: u16) -> bool {

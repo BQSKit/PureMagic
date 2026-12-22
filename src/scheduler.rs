@@ -336,7 +336,7 @@ pub(crate) struct Scheduler {
     timers: AccumTimers,
     loop_timer: usize,
     other_timer: usize,
-    pps_pending: Vec<PauliProduct>,
+    pps_pending: Vec<i32>,
     /// Remaining unresolved parent count per product; decremented as parents complete.
     remaining_parents: Vec<usize>,
     pub(crate) pp_paths: Vec<(i32, Option<Rc<TreeGraph>>)>,
@@ -369,9 +369,10 @@ pub(crate) struct Scheduler {
     /// The operators T gates and measurements scheduled this lcycle ran about, where the
     /// frame changed them. Populated in sched_remaining; consumed in process_t_gate_outcomes.
     t_conjugated_bases: HashMap<i32, Vec<Operator>>,
-    /// T gate and measurement IDs whose precomputed_terminals/root_info currently reflect
-    /// conjugated operators; `conjugate_rotation` restores them once nothing is owed.
-    conjugated_t_products: HashSet<i32>,
+    /// T gates and measurements whose precomputed_terminals/root_info currently reflect
+    /// conjugated operators, with those operators; `conjugate_rotation` restores them
+    /// once nothing is owed.
+    conjugated_t_products: HashMap<i32, Vec<Operator>>,
     /// S product IDs fully discharged for free by `try_merge_s_correction`: a pending
     /// correction merged with this product's own S to a net power of 0 or 2 (identity or
     /// classical Z), so zero physical gates were scheduled. Consulted by `unlock_children`/
@@ -459,7 +460,7 @@ impl Scheduler {
             next_correction_id: n_initial_products,
             n_circuit_products: n_initial_products as usize,
             t_conjugated_bases: HashMap::new(),
-            conjugated_t_products: HashSet::new(),
+            conjugated_t_products: HashMap::new(),
             free_merged_products: HashSet::new(),
         }
     }
@@ -483,7 +484,7 @@ impl Scheduler {
         self.cultivation.fill_pool(120 * n_t_products.max(1) + self.input.topo.n_nodes);
         self.precompute_terminals_and_roots();
         self.precompute_multi_term_clifford_trees();
-        self.pps_pending = self.input.circuit.initial_products().cloned().collect();
+        self.pps_pending = self.input.circuit.initial_products().map(|pp| pp.id).collect();
         self.remaining_parents = (0..self.input.circuit.n_products())
             .map(|id| self.input.circuit.product(id as i32).parents.len())
             .collect();
@@ -511,7 +512,10 @@ impl Scheduler {
                     self.current_lcycle,
                     self.pps_pending
                         .iter()
-                        .map(|pp| format!("{}:{}", pp.id, pp.to_operator_str()))
+                        .map(|&id| {
+                            let pp = self.input.circuit.product(id);
+                            format!("{}:{}", pp.id, pp.to_operator_str())
+                        })
                         .collect::<Vec<_>>(),
                 )
                 .cyan()
@@ -585,7 +589,8 @@ impl Scheduler {
                 debug_sched!("Could not schedule anything on lcycle {}", self.current_lcycle);
                 // Only error if T gates are pending: pending Cliffords may just be waiting on a
                 // temporarily-blocked correction S gate and don't need magic to make progress.
-                let has_pending_t = self.pps_pending.iter().any(|pp| pp.gate_type.is_t());
+                let has_pending_t =
+                    self.pps_pending.iter().any(|&id| self.input.circuit.product(id).gate_type.is_t());
                 if has_pending_t
                     && !(0..self.input.topo.n_nodes)
                         .any(|node_i| self.input.topo.is_cultivating(node_i as u16))
@@ -825,10 +830,11 @@ impl Scheduler {
         topo: &TopoGraph, terminals: &[u16],
     ) -> Vec<(bool, Vec<u16>, Vec<u16>)> {
         let mut root_info = Vec::with_capacity(terminals.len());
+        let is_terminal = crate::utils::IdSet::new(terminals);
         for &term_id in terminals {
             let node = topo.node(term_id);
             let is_paired =
-                node.paired_data_id.map(|pid| terminals.contains(&pid)).unwrap_or(false);
+                node.paired_data_id.map(|pid| is_terminal.contains(pid)).unwrap_or(false);
             let mut preferred = Vec::new();
             let mut side = Vec::new();
             if is_paired {
@@ -896,7 +902,7 @@ impl Scheduler {
     /// `t_conjugated_bases` when they differ).
     fn conjugate_rotation(&mut self, pp_id: i32) -> Rotation {
         let orig = &self.input.circuit.product(pp_id).operators;
-        let was_conjugated = self.conjugated_t_products.contains(&pp_id);
+        let was_conjugated = self.conjugated_t_products.contains_key(&pp_id);
         // Common case: nothing owed on these qubits, and nothing to restore.
         if self.frame.clear_on(orig) && !was_conjugated {
             return Rotation::Run;
@@ -929,8 +935,12 @@ impl Scheduler {
             }
         } else {
             info_sched!("  {} conjugated by the correction frame to {:?}", pp_id, ops);
-            self.set_terminals(pp_id, &ops);
-            self.conjugated_t_products.insert(pp_id);
+            // A product that waits keeps its conjugated operators from one lcycle to
+            // the next, so its terminals need recomputing only when they change.
+            if self.conjugated_t_products.get(&pp_id) != Some(&ops) {
+                self.set_terminals(pp_id, &ops);
+                self.conjugated_t_products.insert(pp_id, ops.clone());
+            }
             self.t_conjugated_bases.insert(pp_id, ops);
         }
         Rotation::Run
@@ -1090,7 +1100,8 @@ impl Scheduler {
                 // lcycle, and a T gate whose only ready states sit in its own roots (where a
                 // state cannot be injected, since the patch would be joined on two sides)
                 // waits for a cultivating patch to finish.
-                let has_pending_t = self.pps_pending.iter().any(|pp| pp.gate_type.is_t());
+                let has_pending_t =
+                    self.pps_pending.iter().any(|&id| self.input.circuit.product(id).gate_type.is_t());
                 let topo = &self.input.topo;
                 if has_pending_t && !(0..topo.n_nodes as u16).any(|id| topo.is_cultivating(id)) {
                     panic!(
@@ -1100,7 +1111,7 @@ impl Scheduler {
                             self.current_lcycle,
                             self.pps_pending
                                 .iter()
-                                .map(|pp| pp.to_operator_str())
+                                .map(|&id| self.input.circuit.product(id).to_operator_str())
                                 .collect::<Vec<_>>()
                                 .join(", "),
                             n_avail_magic,
@@ -1158,7 +1169,7 @@ impl Scheduler {
     fn sched_precomputed(&mut self, plotting: bool) {
         let _timer = accum_start!(self.timers);
         self.remaining_ids_buf.clear();
-        self.remaining_ids_buf.extend(self.pps_pending.iter().map(|pp| pp.id));
+        self.remaining_ids_buf.extend_from_slice(&self.pps_pending);
         let mut to_remove: Vec<i32> = Vec::new();
         // Clone into a local Vec to release the borrow on `remaining_ids_buf`
         // before the loop body calls `&mut self` methods.
@@ -1179,7 +1190,7 @@ impl Scheduler {
             let pp = self.input.circuit.product(pp_id);
             if pp.gate_type.is_m()
                 && (!self.frame.clear_on(&pp.operators)
-                    || self.conjugated_t_products.contains(&pp_id))
+                    || self.conjugated_t_products.contains_key(&pp_id))
             {
                 // Owed corrections conjugate it, possibly widening it, so its
                 // precomputed patches no longer fit: it is routed like a T gate.
@@ -1226,7 +1237,7 @@ impl Scheduler {
                 Self::mark_blocked_product_as_used(&mut self.used, &self.input.topo, pp);
             }
         }
-        self.pps_pending.retain(|pp| !to_remove.contains(&pp.id));
+        self.pps_pending.retain(|id| !to_remove.contains(id));
     }
 
     /// Marks the data nodes of a blocked product as used so that other products
@@ -1369,7 +1380,7 @@ impl Scheduler {
     fn sched_remaining(&mut self, n_avail_magic: &mut usize, plotting: bool) {
         let _timer = accum_start!(self.timers);
         for i in 0..self.pps_pending.len() {
-            let pp_id = self.pps_pending[i].id;
+            let pp_id = self.pps_pending[i];
             let pp = self.input.circuit.product(pp_id);
             if Self::should_precompute(pp) && !self.dynamic_m.contains(&pp_id) {
                 continue;
@@ -1651,7 +1662,7 @@ impl Scheduler {
         let start = self.cycle_times.is_some().then(std::time::Instant::now);
         self.scheduled_ids_buf.clear();
         self.scheduled_ids_buf.extend(self.pp_paths.iter().map(|(id, _)| *id));
-        self.pps_pending.retain(|pp| !self.scheduled_ids_buf.contains(&pp.id));
+        self.pps_pending.retain(|id| !self.scheduled_ids_buf.contains(id));
         debug_sched!("After purge, pps_to_sched len {}", self.pps_pending.len());
         let t_newly_scheduled = self
             .pp_paths
@@ -1667,8 +1678,7 @@ impl Scheduler {
             "After inserting previous lcycle cliffords, pps_to_sched len {}",
             self.pps_pending.len()
         );
-        self.pps_pending
-            .extend(self.children_buf.iter().map(|&id| self.input.circuit.product(id).clone()));
+        self.pps_pending.extend_from_slice(&self.children_buf);
         debug_sched!(
             "After adding {} children, pps_to_sched len {}",
             self.children_buf.len(),
@@ -1746,13 +1756,11 @@ impl Scheduler {
             }
             // Free-merged S products (see try_merge_s_correction) are single-lcycle,
             // zero-node events - fall straight through to unlocking their children.
-            let children: Vec<i32> = self.input.circuit.product(pp_id).children.clone();
-            for child_id in children {
-                self.remaining_parents[child_id as usize] -= 1;
-                if self.remaining_parents[child_id as usize] == 0
-                    && !self.children_buf.contains(&child_id)
-                {
-                    self.children_buf.push(child_id);
+            let (remaining, buf) = (&mut self.remaining_parents, &mut self.children_buf);
+            for &child_id in &self.input.circuit.product(pp_id).children {
+                remaining[child_id as usize] -= 1;
+                if remaining[child_id as usize] == 0 && !buf.contains(&child_id) {
+                    buf.push(child_id);
                 }
             }
         }
@@ -1951,11 +1959,8 @@ impl Scheduler {
         let fail_pct =
             if tot_t > 0 { 100.0 * self.t_gate_failures as f64 / tot_t as f64 } else { 0.0 };
         println!("Magic state cultivation time:");
-        let mean = self.cultivation.cultivation_times_log.iter().sum::<i32>() as f64
-            / self.cultivation.cultivation_times_log.len() as f64;
-        let min = self.cultivation.cultivation_times_log.iter().min().copied().unwrap_or(0);
-        let max = self.cultivation.cultivation_times_log.iter().max().copied().unwrap_or(0);
-        println!("  number:  {}", self.cultivation.cultivation_times_log.len());
+        let (mean, min, max) = self.cultivation.cultivation_time_summary();
+        println!("  number:  {}", self.cultivation.n_cultivations());
         println!("  average: {:.2}", mean);
         println!("  min:     {}", min);
         println!("  max:     {}", max);
@@ -2022,15 +2027,14 @@ impl Scheduler {
     /// Each line contains: `<cultivation_time> <normalized_count>` where
     /// `normalized_count = count(t) / total_events` for t in [min, max].
     fn write_cultivation_dist(&self, fname: &str, min: i32, max: i32) -> io::Result<()> {
-        let times = &self.cultivation.cultivation_times_log;
-        let total = times.len();
+        let total = self.cultivation.n_cultivations();
         if total == 0 || min > max {
             return Ok(());
         }
         let f = File::create(fname)?;
         let mut buf_f = BufWriter::new(f);
         for t in min..=max {
-            let count = times.iter().filter(|&&v| v == t).count();
+            let count = self.cultivation.n_cultivations_of(t);
             let normalized = count as f64 / total as f64;
             writeln!(buf_f, "{} {:.6}", t, normalized)?;
         }

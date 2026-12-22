@@ -20,8 +20,9 @@ pub(crate) struct CultivationManager {
     pool_index: usize,
     /// T-gate products not yet scheduled; used to size pool refills.
     pub(crate) t_products_remaining: usize,
-    new_cultivation_times: Vec<i32>,
-    pub(crate) cultivation_times_log: Vec<i32>,
+    /// How many cultivations finished, by length in lcycles. A histogram holds all the
+    /// end-of-run statistics need, at a constant cost per cultivation.
+    cultivation_time_counts: Vec<u64>,
     pub(crate) magic_node_ids: Vec<u16>,
     pub(crate) magic_node_positions: Vec<(f32, f32)>,
     /// Sorted by x for binary-search pruning in A* heuristic.
@@ -61,8 +62,7 @@ impl CultivationManager {
             cultivation_time_pool: Vec::new(),
             pool_index: 0,
             t_products_remaining: 0,
-            new_cultivation_times: Vec::new(),
-            cultivation_times_log: Vec::new(),
+            cultivation_time_counts: Vec::new(),
             magic_node_ids: Vec::new(),
             magic_node_positions: Vec::new(),
             ready_magic_positions: Vec::new(),
@@ -189,9 +189,30 @@ impl CultivationManager {
             .sum()
     }
 
-    /// Returns the number of available (ready) magic nodes.
-    /// New cultivation times are drawn before the update loop to avoid
-    /// interleaving RNG calls with the state mutation.
+    /// The number of cultivations that finished.
+    pub(crate) fn n_cultivations(&self) -> u64 {
+        self.cultivation_time_counts.iter().sum()
+    }
+
+    /// The number of finished cultivations that took `t` lcycles.
+    pub(crate) fn n_cultivations_of(&self, t: i32) -> u64 {
+        self.cultivation_time_counts.get(t as usize).copied().unwrap_or(0)
+    }
+
+    /// Mean, shortest and longest finished cultivation, in lcycles; the mean is NaN
+    /// and the bounds 0 if none finished.
+    pub(crate) fn cultivation_time_summary(&self) -> (f64, i32, i32) {
+        let c = &self.cultivation_time_counts;
+        let n: u64 = c.iter().sum();
+        let sum: u64 = c.iter().enumerate().map(|(t, &k)| t as u64 * k).sum();
+        let min = c.iter().position(|&k| k > 0).unwrap_or(0) as i32;
+        let max = c.iter().rposition(|&k| k > 0).unwrap_or(0) as i32;
+        (sum as f64 / n as f64, min, max)
+    }
+
+    /// Returns the number of available (ready) magic nodes. A used node draws its
+    /// new cultivation time as the loop reaches it; draws come from the pool in
+    /// order and depend on nothing the loop changes.
     /// `used` marks the nodes any path occupied last lcycle and `consumed` the
     /// magic nodes a T gate took its state from, which `used` also marks.
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
@@ -202,16 +223,7 @@ impl CultivationManager {
         if self.done_len.len() < n_topo_nodes {
             self.done_len.resize(n_topo_nodes, 0);
         }
-        self.new_cultivation_times.clear();
-        for i in 0..self.magic_node_ids.len() {
-            let id = self.magic_node_ids[i];
-            if used[id as usize] {
-                let t = self.draw(n_topo_nodes);
-                self.new_cultivation_times.push(t);
-            }
-        }
         let mut n_ready = 0;
-        let mut cultivation_time_index = 0;
         self.ready_magic_positions.clear();
         self.ready_magic_ids.clear();
         for i in 0..self.magic_node_ids.len() {
@@ -235,14 +247,16 @@ impl CultivationManager {
                     }
                 }
                 // Node was used this lcycle: assign a fresh cultivation time.
-                topo.cultivation_times[id as usize] =
-                    self.new_cultivation_times[cultivation_time_index];
+                topo.cultivation_times[id as usize] = self.draw(n_topo_nodes);
                 topo.busy_counts[id as usize] = 0;
-                cultivation_time_index += 1;
             } else if topo.is_cultivating(id) {
                 topo.busy_counts[id as usize] += 1;
                 if topo.busy_counts[id as usize] == topo.cultivation_times[id as usize] {
-                    self.cultivation_times_log.push(topo.cultivation_times[id as usize]);
+                    let t = topo.cultivation_times[id as usize] as usize;
+                    if t >= self.cultivation_time_counts.len() {
+                        self.cultivation_time_counts.resize(t + 1, 0);
+                    }
+                    self.cultivation_time_counts[t] += 1;
                     self.done_len[id as usize] = topo.cultivation_times[id as usize];
                     topo.cultivation_times[id as usize] = 0;
                     topo.busy_counts[id as usize] = 0;
@@ -270,7 +284,7 @@ mod tests {
     fn new_creates_empty_manager() {
         let mgr = CultivationManager::new(42);
         assert_eq!(mgr.t_products_remaining, 0);
-        assert!(mgr.cultivation_times_log.is_empty());
+        assert_eq!(mgr.n_cultivations(), 0);
         assert!(mgr.magic_node_ids.is_empty());
         assert!(mgr.magic_node_positions.is_empty());
         assert!(mgr.ready_magic_positions.is_empty());
@@ -628,7 +642,7 @@ mod tests {
         let used = vec![false; topo.n_nodes];
         mgr.update_cultivators(&mut topo, &used, &vec![false; used.len()]);
 
-        assert!(mgr.cultivation_times_log.contains(&3));
+        assert_eq!(mgr.n_cultivations_of(3), 1);
         assert_eq!(topo.cultivation_times[first_id as usize], 0);
         assert_eq!(topo.busy_counts[first_id as usize], 0);
     }
