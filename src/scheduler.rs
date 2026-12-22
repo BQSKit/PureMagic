@@ -296,7 +296,8 @@ pub(crate) struct Scheduler {
     /// Footprint and magic node of this lcycle's T gates routed by A* without a
     /// tree, which `pp_paths` cannot carry; only filled while tracing.
     trace_untreed: HashMap<i32, (Vec<u16>, u16)>,
-    /// Wall-clock time of each `schedule_lcycle` call in ns (`--cycle-times`).
+    /// Wall-clock time of each lcycle in ns (`--cycle-times`): `schedule_lcycle` and the
+    /// real-time part of `complete_lcycle`.
     cycle_times: Option<Vec<u64>>,
     /// Footprint of this lcycle's other products scheduled without a tree
     /// (precomputed, carried forward, S/SX, M); only filled while tracing.
@@ -1644,6 +1645,10 @@ impl Scheduler {
         // Before T outcomes are processed, while each product's terminals still
         // reflect the basis it was routed with.
         self.write_trace_lcycle()?;
+        // The rest, up to the record-keeping at the end, is work a controller does
+        // every lcycle before it can schedule the next, so it counts in the lcycle's
+        // time. The trace above and the records below do not.
+        let start = self.cycle_times.is_some().then(std::time::Instant::now);
         self.scheduled_ids_buf.clear();
         self.scheduled_ids_buf.extend(self.pp_paths.iter().map(|(id, _)| *id));
         self.pps_pending.retain(|pp| !self.scheduled_ids_buf.contains(&pp.id));
@@ -1669,6 +1674,11 @@ impl Scheduler {
             self.children_buf.len(),
             self.pps_pending.len()
         );
+        if let (Some(t0), Some(last)) =
+            (start, self.cycle_times.as_mut().and_then(|times| times.last_mut()))
+        {
+            *last += t0.elapsed().as_nanos() as u64;
+        }
         let lcycle_ids: Vec<i32> = self.pp_paths.iter().map(|(id, _)| *id).collect();
         self.lcycle_scheduled.push((self.current_lcycle, lcycle_ids));
         #[cfg(debug_assertions)]
@@ -1811,8 +1821,10 @@ impl Scheduler {
     /// ran about, so the checker can replay the correction frame.
     /// The attempt length is the cultivation attempt that produced the
     /// consumed state, so the checker can confirm the patch was free for it.
-    /// Records the wall-clock time of every logical cycle's scheduling, the span
-    /// the "schedule_lcycle" timer accumulates, for `write_cycle_times`.
+    /// Records the wall-clock time of every logical cycle, for `write_cycle_times`:
+    /// `schedule_lcycle` and the part of `complete_lcycle` a controller must also
+    /// do each lcycle (T outcomes, the correction frame, releasing children,
+    /// advancing Cliffords), but not the trace or the records kept for output.
     pub(crate) fn enable_cycle_times(&mut self) {
         self.cycle_times = Some(Vec::new());
     }
