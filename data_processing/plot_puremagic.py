@@ -102,6 +102,8 @@ class Series:
     ratio_label: Optional[str] = None
     point_labels: Optional[list] = None
     y_key: Optional[str] = None
+    # (low, high) per point, drawn as a range bar; None where there is no range.
+    yerr: Optional[list] = None
 
 
 # ---------------------------------------------------------------------------
@@ -153,6 +155,8 @@ def parse_output_file(filepath):
                 "magic_qubits": cur.get("magic_qubits"),
                 "loaded_qubits": cur.get("loaded_qubits"),
                 "timing": cur.get("timing"),
+                "timing_lo": cur.get("timing_lo"),
+                "timing_hi": cur.get("timing_hi"),
                 "avg_cultivation_time": cur.get("avg_cultivation_time"),
                 "min_volume": cur.get("min_volume"),
                 "ppl": cur.get("ppl"),
@@ -169,6 +173,8 @@ def parse_output_file(filepath):
             "cliffords",
             "layers",
             "timing",
+            "timing_lo",
+            "timing_hi",
             "loaded_qubits",
             "avg_cultivation_time",
             "min_volume",
@@ -252,6 +258,11 @@ def parse_output_file(filepath):
                 cur["parallel_efficiency"] = float(m.group(1))
             if m := re.match(r"schedule_lcycle\s+total:.*avg:\s*([0-9.eE+\-]+)\s*(\S+)\s+max:", s):
                 cur["timing"] = float(m.group(1)) * _TO_US.get(m.group(2), 1.0)
+            # The mean cycle time of each repeated run of this configuration, when the
+            # log kept is one of several (the timing sweep keeps the median run).
+            if m := re.match(r"Cycle time repeats \(us\):\s+(.+)", s):
+                reps = [float(v) for v in m.group(1).split()]
+                cur["timing_lo"], cur["timing_hi"] = min(reps), max(reps)
 
             if re.match(r"Timing: main took", s):
                 _flush()
@@ -453,6 +464,25 @@ def _label_bars(ax, container, fmt="%.3g"):
     ax.bar_label(container, fmt=fmt, fontsize=_BAR_LABEL_FONTSIZE, padding=2)
 
 
+# Set from --legend-above: place the legend above the plot area instead of inside it.
+_LEGEND_ABOVE = False
+
+
+def _legend(ax, handles, labels):
+    if _LEGEND_ABOVE:
+        ax.legend(
+            handles,
+            labels,
+            fontsize=_LEGEND_FONTSIZE,
+            loc="lower center",
+            bbox_to_anchor=(0.5, 1.02),
+            ncol=2,
+            frameon=False,
+        )
+    else:
+        ax.legend(handles, labels, fontsize=_LEGEND_FONTSIZE)
+
+
 def _combine_legend(ax, ax2=None, no_legend=False):
     """Collect handles+labels from ax (and optionally ax2) and attach to ax."""
     if no_legend:
@@ -467,9 +497,7 @@ def _combine_legend(ax, ax2=None, no_legend=False):
     filtered = [(h, l) for h, l in zip(handles, labels) if l != "_nolegend_"]
     if filtered:
         handles, labels = zip(*filtered)
-        ax.legend(handles, labels, fontsize=_LEGEND_FONTSIZE)
-    else:
-        ax.legend(handles, labels, fontsize=_LEGEND_FONTSIZE)
+    _legend(ax, handles, labels)
 
 
 # ---------------------------------------------------------------------------
@@ -759,6 +787,19 @@ def main():
     )
     parser.add_argument("--hline", action="store_true", default=False)
     parser.add_argument(
+        "--legend-above",
+        action="store_true",
+        default=False,
+        help="Place the legend above the plot area, in two columns, so it covers no data.",
+    )
+    parser.add_argument(
+        "--no-fit",
+        action="append",
+        default=[],
+        metavar="SUBSTRING",
+        help="Draw no timing trendline for series whose label contains SUBSTRING (repeatable).",
+    )
+    parser.add_argument(
         "--hline-at",
         dest="hline_at",
         type=float,
@@ -856,6 +897,8 @@ def main():
         ),
     )
     args = parser.parse_args()
+    global _LEGEND_ABOVE
+    _LEGEND_ABOVE = args.legend_above
 
     # -----------------------------------------------------------------------
     # Validate -c (always required)
@@ -1132,6 +1175,9 @@ def main():
                     ys_vals = [1.0 / v if v else float("nan") for v in raw_ys]
                 else:
                     ys_vals = raw_ys
+                yerr = None
+                if y_key == "timing" and "timing_lo" in d1 and d1["timing_lo"].notna().any():
+                    yerr = list(zip(d1["timing_lo"].tolist(), d1["timing_hi"].tolist()))
                 series_list.append(
                     Series(
                         label=label,
@@ -1140,6 +1186,7 @@ def main():
                         circuits=d1["circuit"].fillna("").tolist(),
                         point_labels=pt_labels,
                         y_key=y_key,
+                        yerr=yerr,
                     )
                 )
 
@@ -1205,6 +1252,20 @@ def main():
                     label=s.label if s.label is not None else "_nolegend_",
                 )
             else:
+                if s.yerr:
+                    # Range of the repeated runs, from the fastest to the slowest.
+                    lo = [y - l if pd.notna(l) else 0.0 for y, (l, _) in zip(s.ys, s.yerr)]
+                    hi = [h - y if pd.notna(h) else 0.0 for y, (_, h) in zip(s.ys, s.yerr)]
+                    ax.errorbar(
+                        s.xs,
+                        s.ys,
+                        yerr=[lo, hi],
+                        fmt="none",
+                        ecolor=colour,
+                        elinewidth=0.8,
+                        capsize=2,
+                        zorder=2,
+                    )
                 ax.scatter(
                     s.xs,
                     s.ys,
@@ -1230,7 +1291,11 @@ def main():
                         )
 
             # Power-law trendline for timing y-axis, with IQR outlier rejection in log space
-            if is_timing_y and len(s.xs) >= 2:
+            if (
+                is_timing_y
+                and len(s.xs) >= 2
+                and not any(sub in s.label for sub in args.no_fit)
+            ):
                 xa, ya = np.array(s.xs, float), np.array(s.ys, float)
                 mask = (xa > 0) & (ya > 0)
                 if mask.sum() >= 2:
